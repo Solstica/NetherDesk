@@ -1,0 +1,410 @@
+diff --git a/apps/android/app/build.gradle b/apps/android/app/build.gradle
+index 3c55c16c..c33a3671 100644
+--- a/apps/android/app/build.gradle
++++ b/apps/android/app/build.gradle
+@@ -26,7 +26,7 @@ android {
+     sourceSets.androidTest.java.srcDirs = ['../test/android/java']
+     sourceSets.androidTest.assets.srcDirs = ['../test/android/assets']
+     buildTypes {
+-        debug { applicationIdSuffix '.netherdeskkeys' }
++        debug { applicationIdSuffix '.netherdeskworkstation' }
+         release { minifyEnabled = false }
+     }
+     packaging.jniLibs.useLegacyPackaging = false
+diff --git a/apps/android/app/src/debug/AndroidManifest.xml b/apps/android/app/src/debug/AndroidManifest.xml
+index d229e3ff..8d5a8599 100644
+--- a/apps/android/app/src/debug/AndroidManifest.xml
++++ b/apps/android/app/src/debug/AndroidManifest.xml
+@@ -1,5 +1,5 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+-    <application android:label="NetherDesk Keyboard Test" tools:replace="android:label">
++    <application android:label="NetherDesk Workstation Test" tools:replace="android:label">
+         <service android:name=".RemoteShortcutCaptureService" android:exported="true"
+             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+             android:label="@string/netherdesk_shortcut_service_label">
+diff --git a/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml b/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml
+index 102fa329..d0235b21 100644
+--- a/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml
++++ b/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml
+@@ -1,4 +1,4 @@
+ <resources>
+-    <string name="netherdesk_shortcut_service_label">NetherDesk Alt+Tab 接管（实验）</string>
++    <string name="netherdesk_shortcut_service_label">NetherDesk Workstation Alt+Tab 接管（实验）</string>
+     <string name="netherdesk_shortcut_service_description">仅当 Windows 远程会话在前台且您主动开启 Alt+Tab 接管时请求按键过滤。不读取屏幕内容、记录按键或读取文本；其他按键不拦截。可随时在此关闭权限。</string>
+ </resources>
+diff --git a/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml b/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml
+index fb06c071..525f3732 100644
+--- a/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml
++++ b/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml
+@@ -1,4 +1,4 @@
+ <resources>
+-    <string name="netherdesk_shortcut_service_label">NetherDesk Alt+Tab (experimental)</string>
++    <string name="netherdesk_shortcut_service_label">NetherDesk Workstation Alt+Tab (experimental)</string>
+     <string name="netherdesk_shortcut_service_description">Optional key filter only while a Windows remote session is in the foreground and Alt+Tab capture is explicitly armed. Does not retrieve screen content, record keys or read text. Other keys are not intercepted. Disable here at any time.</string>
+ </resources>
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+index 2525482e..fbfe1ef4 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+@@ -707,7 +707,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         LinearLayout details=row();TextView detail=text(id.contains(":") ? id : "ID "+id,10,false);detail.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL));detail.setTextColor(ui.secondary);detail.setSingleLine();detail.setEllipsize(TextUtils.TruncateAt.END);details.addView(detail,new LinearLayout.LayoutParams(0,-2,1));
+         boolean hasPassword = RecentConnections.canUseSavedPassword(item);
+         if(hasPassword){View key=ui.icon("key",ui.secondary);key.setContentDescription(L10n.tr("已保存密码"));LinearLayout.LayoutParams keySize=ui.size(10,10);keySize.leftMargin=dp(4);details.addView(key,keySize);}
+-        boolean online=recentPresence.isOnline(id,android.os.SystemClock.elapsedRealtime());String availability=id.contains(":")?"IP":online?L10n.tr("在线"):L10n.tr("离线");TextView presence=text(availability,10,true);presence.setSingleLine();presence.setTextColor(online?ui.green:ui.secondary);LinearLayout.LayoutParams presenceSize=ui.size(-2,-2);presenceSize.leftMargin=dp(5);details.addView(presence,presenceSize);caption.addView(details);card.addView(caption);
++        WorkstationPolicy.Presence state=recentPresence.state(id,android.os.SystemClock.elapsedRealtime());
++        boolean online=state==WorkstationPolicy.Presence.ONLINE;
++        String availability=id.contains(":")?(L10n.isChinese()?"IP · 未检测":"IP · unchecked"):
++                online?L10n.tr("在线"):state==WorkstationPolicy.Presence.OFFLINE?L10n.tr("离线"):(L10n.isChinese()?"未知":"Unknown");TextView presence=text(availability,10,true);presence.setSingleLine();presence.setTextColor(online?ui.green:ui.secondary);LinearLayout.LayoutParams presenceSize=ui.size(-2,-2);presenceSize.leftMargin=dp(5);details.addView(presence,presenceSize);caption.addView(details);card.addView(caption);
+         card.setContentDescription(L10n.tr("连接 ")+title+"，ID "+id+(hasPassword?L10n.tr("，已保存密码"):"")+"，"+availability);card.setClickable(true);card.setFocusable(true);card.setOnClickListener(v->promptConnection(id));
+         card.setOnLongClickListener(v->{actions.run();return true;});return card;
+     }
+@@ -1282,7 +1285,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         addModeSwitch(keyboard, L10n.tr("点击输入框自动弹出键盘"), defaults, SessionControls.AUTO_KEYBOARD, false);
+         LinearLayout clipboard = section(content, L10n.tr("剪贴板"), MobileUi.SETTINGS_CARD_RADIUS);
+         clipboard.setPadding(dp(12), dp(12), dp(12), dp(12));
+-        Switch sync = clipboardSwitch(clipboard, defaults.getBoolean(CLIPBOARD_SYNC, true));
++        Switch sync = clipboardSwitch(clipboard, defaults.getBoolean(CLIPBOARD_SYNC, WorkstationPolicy.DEFAULT_AUTO_CLIPBOARD));
+         sync.setOnCheckedChangeListener((button, checked) -> defaults.edit().putBoolean(CLIPBOARD_SYNC, checked).apply());
+         LinearLayout panning = section(content, L10n.tr("光标贴边时画面行为"), MobileUi.SETTINGS_CARD_RADIUS,
+                 L10n.tr("放大后可用三指拖动画面。"));
+@@ -1747,7 +1750,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+                 clipboardDialog.isShowing() && clipboardDialog.getWindow().getDecorView().hasWindowFocus());
+         session.clipboardSync.setFocused(focused && foreground && resumed && ready && hasNetworkConsent() &&
+                 "session".equals(page) && !pictureInPictureUi && !isInPictureInPictureMode() &&
+-                !session.isClosed() && !session.isViewOnly(), sessionDefaults.getBoolean(CLIPBOARD_SYNC, true));
++                !session.isClosed() && !session.isViewOnly(), sessionDefaults.getBoolean(CLIPBOARD_SYNC, WorkstationPolicy.DEFAULT_AUTO_CLIPBOARD));
+     }
+ 
+     private Switch clipboardSwitch(LinearLayout panel, boolean enabled) {
+@@ -1759,7 +1762,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         sync.setSwitchPadding(dp(8));
+         sync.setChecked(enabled);
+         panel.addView(sync);
+-        TextView hint = text(L10n.tr("默认开启。返回前台时会发送新复制的文本。远端复制的文本会覆盖本机剪贴板。"), 12, false);
++        TextView hint = text(L10n.isChinese()
++                ? "新配置默认手动。仅开启同步后，前台新复制的文本会自动同步。手动发送和接收也须获得远端主机剪贴板授权。"
++                : "New profiles default to manual. Automatic sync sends new text while in the foreground only when enabled. Manual send and receive also require host clipboard permission.",12,false);
+         hint.setTextColor(ui.secondary);
+         panel.addView(hint);
+         return sync;
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RecentConnectionPresence.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RecentConnectionPresence.java
+index 873fd98e..e85913c6 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/RecentConnectionPresence.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RecentConnectionPresence.java
+@@ -36,9 +36,11 @@ final class RecentConnectionPresence {
+         refresh(now);changed.run();
+     }
+     boolean isConnected(){return connected;}
++    WorkstationPolicy.Presence state(String id,long now){
++        return WorkstationPolicy.presence(connected,awaitingSnapshot,online.get(id),updatedAt.get(id),now,MAX_AGE);
++    }
+     boolean isOnline(String id,long now){
+-        Long time=updatedAt.get(id);
+-        return connected&&!awaitingSnapshot&&Boolean.TRUE.equals(online.get(id))&&time!=null&&now-time<MAX_AGE;
++        return state(id,now)==WorkstationPolicy.Presence.ONLINE;
+     }
+     void receive(JSONObject message,long now){
+         if(!connected)return;
+@@ -66,9 +68,10 @@ final class RecentConnectionPresence {
+     }
+     void refreshAfterWake(String id, long now) {
+         if (!watched.contains(id)) return;
+-        online.remove(id);
++        boolean removed=online.remove(id)!=null;
+         updatedAt.remove(id);
+         refresh(now);
++        if(removed)changed.run();
+     }
+     void maintain(long now){
+         if(!connected)return;
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
+index ac28c0a5..912491d7 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
+@@ -96,7 +96,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+     void fileBrowserChanged(org.json.JSONObject event) {
+         if (remoteList != null) remoteList.receive(event);
+     }
+-    private String menuPage="controls";
++    private String menuPage="quick", detailReturnPage="quick";
+     private RemoteNetworkStatistics.Snapshot network=new RemoteNetworkStatistics().snapshot(0);
+     private RemoteVideoSettings settings=new RemoteVideoSettings(1);
+     private final java.util.List<SettingRow> settingRows=new java.util.ArrayList<>();
+@@ -186,7 +186,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         orb.addView(orbFace, new LayoutParams(-1, -1));
+         ImageView brand=new ImageView(context);brand.setImageResource(R.drawable.mobile_brand);brand.setScaleType(ImageView.ScaleType.CENTER_CROP);brand.setBackground(ui.background(Color.WHITE,23));brand.setClipToOutline(true);brand.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+         orbFace.addView(brand, new LayoutParams(ui.dp(46), ui.dp(46), Gravity.CENTER));
+-        drag(orb,orb,()->{if(menu==null)openMenu("controls");else closeMenu();});
++        drag(orb,orb,()->{if(menu==null)openMenu("quick");else closeMenu();});
+         orb.setOnGenericMotionListener(CONSUME_MOUSE_BUTTONS);
+         orb.setOnHoverListener((v, event) -> {
+             if (event.getActionMasked() == MotionEvent.ACTION_HOVER_ENTER ||
+@@ -196,7 +196,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+             return false;
+         });
+     }
+-    void setRelative(boolean value){relative=value;if(menu!=null&&menuPage.equals("controls"))openMenu("controls");}
++    void setRelative(boolean value){relative=value;refreshSessionControls();}
+     void setHostPlatform(String platform){
+         keyboard.setPlatform(platform);
+         macHost = "macos".equals(platform);
+@@ -288,7 +288,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         if (gameVideo == null) return;
+         gameVideo.setNativeTouch(!gameSession.isViewOnly() && inputDefaults.getBoolean("nativeTouch", false));
+         positionMouse();
+-        if (menu != null && menuPage.equals("controls")) openMenu("controls");
++        refreshSessionControls();
+     }
+     private GradientDrawable sessionStatusBackground() {
+         return ui.background(0xB0202024, 14);
+@@ -403,8 +403,11 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         // Keep the pointer and viewport geometry while the panel temporarily hides the bar.
+         mouseBar.setVisibility(menu == null && !gameVideo.desktopMouseCaptured() ? VISIBLE : INVISIBLE);
+     }
+-    void refreshSessionControls() { if (menu != null && menuPage.equals("controls")) openMenu("controls"); }
+-    void setMuted(boolean value){muted=value;if(menu!=null&&menuPage.equals("controls"))openMenu("controls");}
++    private boolean controlsPage(String page) {
++        return page.equals("quick") || page.equals("controls") || page.equals("modes");
++    }
++    void refreshSessionControls() { if (menu != null && controlsPage(menuPage)) openMenu(menuPage); }
++    void setMuted(boolean value){muted=value;refreshSessionControls();}
+     boolean acceptsTouchpadScroll() { return menu == null && waiting.getVisibility() == GONE; }
+     boolean acceptsRemappedMouseButton() {
+         return acceptsTouchpadScroll() && !keyboard.isOpen() && !orbHovered && (!gameActive || gameVideo.mouseCaptured());
+@@ -576,7 +579,57 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         if (restoreMouse) { positionMouse(); renderResizeNotice(); actions.shortcutContextChanged(); }
+         updateOrbIdleTimer();
+     }
++    private void disconnectFromMenu() {
++        closeMenu(); closeKeyboard(); actions.disconnect(); // original confirmation
++    }
++    private int quickColumns() {
++        return WorkstationPolicy.columns(getMeasuredWidth() - getPaddingLeft() - getPaddingRight() >= ui.dp(560));
++    }
++    private void quickPage(LinearLayout body) {
++        menuColumns = quickColumns();
++        WorkstationPolicy.Quick[] items = WorkstationPolicy.Quick.values();
++        boolean zh = L10n.isChinese();
++        String[] names = zh ? new String[]{"切屏","模式","画质","键盘","文件","断开"} :
++                new String[]{"Displays","Mode","Quality","Keyboard","Files","Disconnect"};
++        String[] icons = {"display","mouse","sliders","keyboard","folder","close"};
++        Runnable[] callbacks = {
++                () -> { closeMenu(); actions.display(); },
++                () -> openMenu("modes"), () -> openMenu("video"),
++                () -> { closeMenu(); toggleKeyboard(); },
++                () -> openMenu("files"), this::disconnectFromMenu};
++        boolean active = gameSession != null && !gameSession.isClosed();
++        boolean viewOnly = active && gameSession.isViewOnly();
++        boolean fixed = active && gameSession.displayFixed;
++        for (int first=0; first<items.length; first+=menuColumns) {
++            LinearLayout row = ui.row();
++            for (int n=first; n<Math.min(items.length,first+menuColumns); n++) {
++                final int index=n;
++                boolean enabled = WorkstationPolicy.enabled(items[n],active,fixed,viewOnly,gameActive);
++                boolean danger = items[n] == WorkstationPolicy.Quick.DISCONNECT;
++                LinearLayout tile = ui.column(); tile.setGravity(Gravity.CENTER);
++                tile.setBackground(ui.background(ui.dark ? ui.control : 0xFFF0F0F2,9));
++                tile.addView(ui.icon(icons[n], danger ? ui.red : ui.ink),ui.size(20,20));
++                ui.gap(tile,4);
++                TextView caption=ui.text(names[n],10,true);
++                caption.setMaxLines(2);
++                caption.setGravity(Gravity.CENTER);
++                caption.setTextColor(danger ? ui.red : ui.ink);
++                tile.addView(caption);
++                tile.setContentDescription(names[n]+(enabled ? "" : (zh ? "（当前不可用）" : " (unavailable)")));
++                tile.setClickable(enabled);tile.setFocusable(enabled);tile.setEnabled(enabled);
++                if (enabled) tile.setOnClickListener(v -> callbacks[index].run());
++                else tile.setAlpha(.42f);
++                LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0,ui.dp(52),1);
++                if (n>first) cell.leftMargin=ui.dp(7);
++                row.addView(tile,cell);
++            }
++            body.addView(row);
++            if (first+menuColumns<items.length) ui.gap(body,7);
++        }
++    }
+     private void openMenu(String page){
++        if ((page.equals("video") || page.equals("files") || page.equals("network"))
++                && controlsPage(menuPage)) detailReturnPage=menuPage;
+         if (gameSession != null) gameSession.cancelTextFocus();
+         cancelMouseInput();
+         closeMenu(false);menuPage=page;
+@@ -589,13 +642,15 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         menu.setOnGenericMotionListener(CONSUME_MOUSE_BUTTONS);
+         menu.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+         LinearLayout header=ui.row();
+-        if (!page.equals("controls")) {
++        if (!page.equals("quick")) {
+             boolean browser = page.equals("browser");
++            String backPage = browser ? "files" : controlsPage(page) ? "quick" : detailReturnPage;
+             header.addView(ui.iconButton("back", L10n.tr(browser ? "文件传输" : "返回控制栏"),
+-                    () -> openMenu(browser ? "files" : "controls")), ui.size(28, 32));
++                    () -> openMenu(backPage)), ui.size(28, 32));
+         }
+         String label = switch (page) {
+-            case "controls" -> "●  已连接";
++            case "quick", "controls" -> "●  已连接";
++            case "modes" -> L10n.isChinese() ? "控制模式" : "Control mode";
+             case "video" -> "画面设置";
+             case "browser" -> "远端文件";
+             case "files" -> "文件传输";
+@@ -603,7 +658,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         };
+         boolean filePage = page.equals("files") || page.equals("browser");
+         TextView title = ui.text(L10n.tr(label), filePage ? 17 : 14, true);
+-        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));header.addView(ui.iconButton("close",L10n.tr("关闭控制栏"),this::closeMenu),ui.size(30,32));menu.addView(header);ui.gap(menu,9);
++        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
++        if (page.equals("quick")) {
++            TextView more=ui.action(L10n.isChinese() ? "更多" : "More",ui.blue,() -> openMenu("controls"));
++            more.setTextSize(12);
++            header.addView(more,ui.size(56,36));
++        }
++        header.addView(ui.iconButton("close",L10n.tr("关闭控制栏"),this::closeMenu),ui.size(30,32));menu.addView(header);ui.gap(menu,9);
+         if(page.equals("video")){videoFeedback=ui.text("",12,false);videoFeedback.setOnClickListener(v -> actions.retryVideoSettings());videoFeedback.setPadding(0,0,0,ui.dp(9));menu.addView(videoFeedback);}
+         LinearLayout body = ui.column();
+         if (page.equals("browser")) {
+@@ -633,8 +694,10 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+                 body.setPadding(0, 0, ui.dp(6), 0);
+             }
+         }
+-        if(page.equals("controls")){
+-            if (actions.showLegacyAltTab()) {
++        if (page.equals("quick")) {
++            quickPage(body);
++        } else if(page.equals("controls") || page.equals("modes")){
++            if (page.equals("controls") && actions.showLegacyAltTab()) {
+                 boolean armed=actions.legacyAltTabArmed();
+                 String shortcutLabel = L10n.isChinese() ? (armed ? "关闭 Alt+Tab 接管" : "Alt+Tab 接管（实验）") :
+                         (armed ? "Stop Alt+Tab capture" : "Alt+Tab capture (experimental)");
+@@ -654,13 +717,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+                             gameSession != null && gameSession.microphonePending() ? "连接中…" : "共享麦克风"), L10n.tr("固定指针"), L10n.tr("翻转滚轮方向"), L10n.tr("跟随指针"), L10n.tr("按键映射")};
+             String[] icons={"keyboard","mouse","mouse","display","sliders","audio","folder","chart","clipboard","eye","gamepad","mouse","monitor_eye","rotate","settings","microphone","cursor_lock","invert_wheel","cursor_follow","keyboard"};
+             Runnable[] clicks={()->{closeMenu();toggleKeyboard();},this::toggleMouse,actions::mouse,actions::display,()->openMenu("video"),actions::mute,()->openMenu("files"),()->openMenu("network"),actions::clipboard,actions::togglePrivacy,this::toggleGame,this::toggleNativeTouch,this::toggleViewOnly,
+-                    () -> { actions.setAutoRotate(!actions.autoRotate()); openMenu("controls"); },
++                    () -> { actions.setAutoRotate(!actions.autoRotate()); openMenu(page); },
+                     () -> { closeMenu(); gamePad.setEditing(true); }, actions::toggleMicrophone,
+                     () -> {
+                         float startAngle = pointerShackle.getRotationY();
+                         gameVideo.setFixedMousePointer(!pinned);
+                         mouse.setMode(pinned ? Mode.MANUAL : Mode.PINNED);
+-                        openMenu("controls");
++                        openMenu(page);
+                         if (pointerShackle != null) {
+                             pointerShackle.setRotationY(startAngle);
+                             pointerShackle.animate().rotationY(pinned ? 180 : 0).setDuration(200).start();
+@@ -669,18 +732,20 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+                     () -> {
+                         gameVideo.setInvertWheel(!inverted);
+                         inputDefaults.edit().putBoolean(VirtualMousePreference.INVERT_WHEEL_KEY, !inverted).apply();
+-                        openMenu("controls");
++                        openMenu(page);
+                     },
+                     () -> {
+                         Mode next = follows ? Mode.MANUAL : Mode.FOLLOW;
+                         gameVideo.setMouseBarMode(next);
+                         mouse.setMode(next);
+-                        openMenu("controls");
++                        openMenu(page);
+                     },
+                     () -> { closeMenu(); actions.releasePhysicalKeys(); actions.keyboardMapping(); }};
+             menuColumns=controlColumns();
+             java.util.List<Integer> visibleControls=new java.util.ArrayList<>();
+-            int[] controlOrder = {12, 0, 1, PIN_POINTER, FOLLOW_POINTER, INVERT_WHEEL, KEYBOARD_MAPPING, 2, 11, 10, EDIT_GAME_CONTROLS, 3, 4, 13, 5, 15, 8, 6, 7, 9};
++            int[] controlOrder = page.equals("modes")
++                    ? new int[]{12,1,PIN_POINTER,FOLLOW_POINTER,INVERT_WHEEL,KEYBOARD_MAPPING,2,11,10,EDIT_GAME_CONTROLS,13}
++                    : new int[]{12,0,1,PIN_POINTER,FOLLOW_POINTER,INVERT_WHEEL,KEYBOARD_MAPPING,2,11,10,EDIT_GAME_CONTROLS,3,4,13,5,15,8,6,7,9};
+             for (int index : controlOrder) {
+                 if (index == 3 && gameSession != null && gameSession.displayFixed) continue;
+                 if (index == EDIT_GAME_CONTROLS && !gameActive) continue;
+@@ -717,14 +782,16 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+                     if(index==9){privacyButton=control;privacyIcon=icon;privacyCaption=caption;}
+                     LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,ui.dp(52),1);if(col>0)p.leftMargin=ui.dp(7);line.addView(control,p);
+                 }body.addView(line);if((row+1)*menuColumns<controlCount)ui.gap(body,7);}
+-            privacyFeedback=ui.text("",11,false);privacyFeedback.setTextColor(ui.secondary);privacyFeedback.setPadding(0,ui.dp(7),0,0);privacyFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(privacyFeedback);renderPrivacy();
+-            ui.gap(body,7);
+-            sendLabel=ui.text("",11,false);sendLabel.setTextColor(ui.secondary);sendLabel.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(sendLabel);
+-            receiveLabel=ui.text("",11,false);receiveLabel.setTextColor(ui.secondary);receiveLabel.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(receiveLabel);
+-            transferButton = ui.action("", ui.blue, this::showTransfers);
+-            transferButton.setTextSize(13);
+-            body.addView(transferButton);
+-            filesChanged();
++            if (page.equals("controls")) {
++                privacyFeedback=ui.text("",11,false);privacyFeedback.setTextColor(ui.secondary);privacyFeedback.setPadding(0,ui.dp(7),0,0);privacyFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(privacyFeedback);renderPrivacy();
++                ui.gap(body,7);
++                sendLabel=ui.text("",11,false);sendLabel.setTextColor(ui.secondary);sendLabel.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(sendLabel);
++                receiveLabel=ui.text("",11,false);receiveLabel.setTextColor(ui.secondary);receiveLabel.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(receiveLabel);
++                transferButton = ui.action("", ui.blue, this::showTransfers);
++                transferButton.setTextSize(13);
++                body.addView(transferButton);
++                filesChanged();
++            }
+         }else if(page.equals("network")){
+             networkPage(body);
+         }else if(page.equals("video")){
+@@ -753,11 +820,9 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+             settingRows.add(new SettingRow(body,1,L10n.tr("画面采集帧率"),new String[]{"30 fps","60 fps","120 fps","144 fps"},new int[]{30,60,120,144}));ui.gap(body,12);
+             settingRows.add(new SettingRow(body,2,L10n.tr("画面偏好"),RemoteVideoSettings.preferences(),new int[]{0,1,2}));renderVideoSettings();
+         }
+-        if (!filePage) {
++        if (!filePage && !page.equals("quick")) {
+             ui.gap(menu, 9);
+-            TextView disconnect = ui.action(L10n.tr("断开连接"), Color.WHITE, () -> {
+-                closeMenu(); closeKeyboard(); actions.disconnect();
+-            });
++            TextView disconnect = ui.action(L10n.tr("断开连接"), Color.WHITE, this::disconnectFromMenu);
+             disconnect.setMinHeight(ui.dp(34));
+             disconnect.setTextSize(14);
+             disconnect.setBackground(ui.background(DANGER_FILL, 8));
+@@ -1001,7 +1066,8 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+     private int controlColumns(){return getMeasuredHeight()<ui.dp(400)&&getMeasuredWidth()>=ui.dp(400)?4:3;}
+     private int panelWidth(int width) {
+         width -= getPaddingLeft() + getPaddingRight();
+-        int preferred = controlColumns() == 4 ? ui.dp(380) : Math.max(ui.dp(280), Math.min(ui.dp(340), width - ui.dp(160)));
++        int preferred = menuPage.equals("quick") ? (quickColumns() == 6 ? ui.dp(490) : ui.dp(308))
++                : controlColumns() == 4 ? ui.dp(380) : Math.max(ui.dp(280), Math.min(ui.dp(340), width - ui.dp(160)));
+         return Math.max(1, Math.min(width - ui.dp(16), preferred));
+     }
+     private int panelHeight(int height){
+@@ -1214,7 +1280,8 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+     }
+     void constrainPanels(){
+         cancelMouseInput();
+-        if(menu!=null&&menuPage.equals("controls")&&menuColumns!=controlColumns())openMenu("controls");
++        if(menu!=null && controlsPage(menuPage)
++                && menuColumns != (menuPage.equals("quick") ? quickColumns() : controlColumns())) openMenu(menuPage);
+         layoutOrb();
+         if(menu!=null||keyboard.isOpen())requestLayout();
+         positionMouse();
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/WorkstationPolicy.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/WorkstationPolicy.java
+new file mode 100644
+index 00000000..e72bb3a1
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/WorkstationPolicy.java
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package cn.crossdesk.mobile;
++
++/** Pure decisions shared by the compact controls and the recent-device card. */
++final class WorkstationPolicy {
++    static final boolean DEFAULT_AUTO_CLIPBOARD = false;
++    enum Quick { DISPLAY, MODE, QUALITY, KEYBOARD, FILES, DISCONNECT }
++    enum Presence { ONLINE, OFFLINE, UNKNOWN }
++    static int columns(boolean wide) { return wide ? 6 : 3; }
++    static boolean enabled(Quick action, boolean session, boolean fixedDisplay,
++                           boolean viewOnly, boolean game) {
++        if (!session) return false;
++        return switch (action) {
++            case DISPLAY -> !fixedDisplay;
++            case KEYBOARD -> !viewOnly && !game;
++            case FILES -> !viewOnly;
++            case MODE, QUALITY, DISCONNECT -> true;
++        };
++    }
++    static Presence presence(boolean connected, boolean waiting, Boolean online, Long seen,
++                             long now, long maxAge) {
++        if (!connected || waiting || online == null || seen == null ||
++                now < seen || now - seen >= maxAge) return Presence.UNKNOWN;
++        return online ? Presence.ONLINE : Presence.OFFLINE;
++    }
++    private WorkstationPolicy() {}
++}
