@@ -8,7 +8,7 @@ int main() {
     struct Row {std::string_view reason,code;};
     const Row rows[]={
         {"DirectPortUnreachable","tcp_unreachable"},
-        {"ConnectionFailed: sensitive 10.125.182.16","tcp_or_tls_failed"},
+        {"ConnectionFailed: sensitive 192.0.2.44","tcp_or_tls_failed"},
         {"ConnectionTimeout","tcp_or_tls_failed"},{"IceConnectionTimeout","udp_negotiation_timeout"},
         {"UnsupportedNetworkPath","network_path_rejected"},{"NetworkPolicyFailed","network_path_rejected"},
         {"InvalidCertificate","identity_verification_failed"},{"HostKeyChanged","identity_verification_failed"},
