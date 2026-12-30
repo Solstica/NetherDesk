@@ -2,6 +2,12 @@
 
 为「Android 手机 / 平板＋实体键鼠 → 自己的 Windows 电脑」做的开源远控工程。主攻低延迟串流和网络传输。鼠标、键盘、DPI 沿用 CrossDesk 并做回归，不重写已有功能。**第一批 Windows x64 便携与 Android arm64 调试测试包已构建并校验；尚无真机异网延迟或画质胜出的实测结论。**
 
+## 首版连接问题修复（2026-12-30）
+
+首版在新 profile 中先开启可信限制、随后按上游要求读取一个尚未创建的信任库，导致电脑端可信设备管理灰色、连接被关闭。已修正初始化顺序并保持认证开启。[空库修复方法与检查条件](netherdesk/TRUST_REPAIR.md)；[Windows 小修复工具及正式修正版 CI](https://github.com/Solstica/NetherDesk/actions/runs/52731442959)。小工具实际通过 Windows 隔离 fixture 的首次初始化、受限重开及既有存储拒绝覆盖测试。不要通过删除密钥、关闭可信限制或关闭防火墙修复。
+
+[Android IP 直连错误诊断和剪贴板修复](netherdesk/HOTSPOT.md) 使用独立 Side-by-side APK，保留上次 APK 与官方应用，仍需添加该次应用的配对信息。[Android 构建](https://github.com/Solstica/NetherDesk/actions/runs/52730728184)。
+
 ## 当前主线：网络与跟手性
 
 **先不用买服务器。** 同网直连不需要；异网信令不等于媒体中继。仅当 P2P 不通或实测线路较差，才比较靠近两端运营商的中继，另算带宽和流量成本。
