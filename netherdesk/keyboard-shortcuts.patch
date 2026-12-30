@@ -465,7 +465,7 @@ index 00000000..6208af67
 +    }
 +}
 diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
-index 4721b4c8..87839494 100644
+index 4721b4c8..ac28c0a5 100644
 --- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
 +++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
 @@ -35,6 +35,10 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
@@ -532,9 +532,9 @@ index 4721b4c8..87839494 100644
          if(page.equals("controls")){
 +            if (actions.showLegacyAltTab()) {
 +                boolean armed=actions.legacyAltTabArmed();
-+                String label = L10n.isChinese() ? (armed ? "关闭 Alt+Tab 接管" : "Alt+Tab 接管（实验）") :
++                String shortcutLabel = L10n.isChinese() ? (armed ? "关闭 Alt+Tab 接管" : "Alt+Tab 接管（实验）") :
 +                        (armed ? "Stop Alt+Tab capture" : "Alt+Tab capture (experimental)");
-+                body.addView(ui.action(label,ui.blue,() -> {
++                body.addView(ui.action(shortcutLabel,ui.blue,() -> {
 +                    closeMenu();
 +                    actions.toggleLegacyAltTab();
 +                }),ui.size(-1,42));
