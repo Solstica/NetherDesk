@@ -1,0 +1,464 @@
+diff --git a/apps/android/app/build.gradle b/apps/android/app/build.gradle
+index 6a4062fb..0442459c 100644
+--- a/apps/android/app/build.gradle
++++ b/apps/android/app/build.gradle
+@@ -25,7 +25,10 @@ android {
+     sourceSets.main.assets.srcDirs += [layout.buildDirectory.dir('generated/notices')]
+     sourceSets.androidTest.java.srcDirs = ['../test/android/java']
+     sourceSets.androidTest.assets.srcDirs = ['../test/android/assets']
+-    buildTypes.release { minifyEnabled = false }
++    buildTypes {
++        debug { applicationIdSuffix '.netherdeskdiag' }
++        release { minifyEnabled = false }
++    }
+     packaging.jniLibs.useLegacyPackaging = false
+ }
+ 
+diff --git a/apps/android/app/src/debug/AndroidManifest.xml b/apps/android/app/src/debug/AndroidManifest.xml
+new file mode 100644
+index 00000000..c338edd1
+--- /dev/null
++++ b/apps/android/app/src/debug/AndroidManifest.xml
+@@ -0,0 +1,3 @@
++<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
++    <application android:label="NetherDesk Diagnostics" tools:replace="android:label" />
++</manifest>
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/LanFailureDiagnostics.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/LanFailureDiagnostics.java
+new file mode 100644
+index 00000000..cd7774e1
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/LanFailureDiagnostics.java
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package cn.crossdesk.mobile;
++
++import java.util.Set;
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.Collections;
++
++/** The report never stores endpoint text, keys, device IDs or remote messages. */
++final class LanFailureDiagnostics {
++    private static final Set<String> CODES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
++        "tcp_unreachable", "tcp_or_tls_failed", "udp_negotiation_timeout", "network_path_rejected",
++        "identity_verification_failed", "name_resolution_failed", "credentials_rejected", "host_busy",
++        "secure_transport_failed", "incompatible_or_interrupted_handshake", "handshake_timeout",
++        "remote_closed", "peer_preparation_failed", "trust_required", "local_init_failed", "unknown")));
++    static String code(String value) { return value != null && CODES.contains(value) ? value : "unknown"; }
++    static String hint(String value, boolean chinese) {
++        return switch (code(value)) {
++            case "tcp_unreachable", "tcp_or_tls_failed" -> chinese
++                ? "直连 TCP 或安全握手未完成。请核对电脑实际 Wi-Fi IP、显示的端口、程序监听和该热点的防火墙规则。"
++                : "Direct TCP or TLS handshake failed. Check the host Wi-Fi address, displayed port, listener and hotspot firewall.";
++            case "udp_negotiation_timeout" -> chinese
++                ? "直连 UDP 协商超时。请检查热点隔离和电脑对此控制端的 UDP 入站规则。"
++                : "Direct UDP negotiation timed out. Check hotspot isolation and the host's scoped UDP rule.";
++            case "network_path_rejected" -> chinese ? "直连路径不受支持，请检查所选网卡、VPN 和地址。"
++                : "The direct network path was rejected; check adapters, VPN and the selected address.";
++            case "trust_required" -> chinese
++                ? "电脑仅允许可信设备，此手机尚未被信任。请复制本机配对信息，在电脑可信设备列表添加并核对指纹。"
++                : "This phone is not trusted by the host. Add its pairing information to the host's trusted device list and verify the fingerprint.";
++            case "name_resolution_failed" -> chinese ? "域名无法解析，请先用电脑实际 Wi-Fi IPv4 和端口测试。"
++                : "Name resolution failed; first test the actual host Wi-Fi IPv4 and port.";
++            case "identity_verification_failed" -> chinese ? "远端身份或证书验证失败。请核对设备身份，不要绕过验证。"
++                : "Host identity or certificate verification failed. Verify the device; do not bypass authentication.";
++            case "credentials_rejected" -> chinese ? "连接凭据被拒绝。请检查电脑的 IP 直连密码。"
++                : "Connection credentials were rejected. Check the host's direct-IP password.";
++            case "host_busy" -> chinese ? "电脑暂不可接入或认证尝试受限。请稍后再试。"
++                : "The host is busy or authentication is rate-limited. Try again later.";
++            case "secure_transport_failed" -> chinese ? "安全媒体传输建立失败。未关闭证书或加密检查。"
++                : "Secure media transport failed; certificate and encryption checks remain enabled.";
++            case "incompatible_or_interrupted_handshake" -> chinese ? "直连协议握手失败或中断，请核对两端版本。"
++                : "Direct protocol handshake failed or was interrupted; verify both app versions.";
++            case "peer_preparation_failed" -> chinese ? "远端或本机媒体初始化失败，请检查电脑端提示。"
++                : "Peer media initialization failed. Check the host's status.";
++            case "remote_closed" -> chinese ? "电脑关闭了连接。若开启可信设备限制，请核实本机已添加。"
++                : "The host closed the connection. If trusted devices are required, check this phone is paired.";
++            case "handshake_timeout" -> chinese ? "直连握手超时，无法单凭此提示确定是防火墙、热点还是安全握手。"
++                : "Direct handshake timed out. This does not identify firewall, hotspot, or security handshake as the cause.";
++            case "local_init_failed" -> chinese ? "本机连接初始化失败，请重试。"
++                : "Local connection initialization failed. Try again.";
++            default -> chinese ? "IP 直连失败；原因尚未分类。请核对地址、端口、监听、可信设备和热点网络。"
++                : "Direct IP connection failed with no classified cause. Check address, port, listener, trust and hotspot.";
++        };
++    }
++    // Input is the canonical endpoint already normalized by native code.
++    // Only its family and numeric port are reported, not any address string.
++    static String report(String endpoint, String rawCode, long elapsedMs, boolean transportReady,
++                         String rawDefaultTransport) {
++        int split = endpoint.lastIndexOf(':');
++        String address = split < 0 ? "" : endpoint.substring(0, split);
++        String family = address.startsWith("[") ? "ipv6"
++            : address.matches("[0-9]+(?:\\.[0-9]+){3}") ? "ipv4" : address.isEmpty() ? "unknown" : "name";
++        int port = 0;
++        if (split >= 0) try {
++            int p = Integer.parseInt(endpoint.substring(split + 1));
++            if (p > 0 && p <= 65535) port = p;
++        } catch (NumberFormatException ignored) {}
++        String network = Arrays.asList("wifi","cellular","vpn","ethernet","other","unavailable").contains(rawDefaultTransport)
++                ? rawDefaultTransport : "unavailable";
++        return "NetherDesk LAN diagnostic v1\nmode=direct-ip\naddress_family=" + family
++                + "\nport=" + port + "\ncode=" + code(rawCode)
++                + "\nelapsed_ms=" + Math.max(0, elapsedMs) + "\ntransport_ready=" + transportReady
++                + "\nsystem_default_transport=" + network
++                + "\n(default transport is not proof of LAN routing)";
++    }
++    private LanFailureDiagnostics() {}
++}
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+index d99b206e..f14a5e0d 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+@@ -130,6 +130,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private TextView disconnectMessage, lockAction, disconnectAction, cancelDisconnect;
+     private AlertDialog connectionDialog;
+     private String pendingConnectionMessage="";
++    private String lastLanFailure="";
+     private AlertDialog remoteUpdateDialog;
+     private AlertDialog privacyUnlockDialog, windowsUnlockDialog;
+     private RemoteVersionCheck remoteVersionCheck;
+@@ -200,6 +201,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         // Configure edge-to-edge before installing the decor, including on recreation.
+         if (Build.VERSION.SDK_INT>=35) getWindow().setDecorFitsSystemWindows(false);
+         connectViewOnly = state != null && state.getBoolean("connectViewOnly");
++        lastLanFailure = state == null ? "" : state.getString("lanFailure", "");
+         getSystemService(InputManager.class).registerInputDeviceListener(inputDevices, null);
+         getSystemService(android.net.ConnectivityManager.class).registerDefaultNetworkCallback(signalingNetwork);
+         ui=new MobileUi(this);history=new RecentConnections(this);
+@@ -300,6 +302,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         }
+         state.putBoolean("skipThemeConsent",skipThemeConsent);
+         state.putString("themeConnectionMessage",pendingConnectionMessage);
++        state.putString("lanFailure",lastLanFailure);
+         if ("home".equals(page) && remote!=null) state.putString("themeRemoteInput",remote.getText().toString());
+     }
+     private int dp(float value){return ui.dp(value);}
+@@ -591,10 +594,20 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private void showConnectionMessage(){
+         if(pendingConnectionMessage.isEmpty()||!foreground||isFinishing()||isDestroyed())return;
+         if(connectionDialog!=null)connectionDialog.dismiss();
+-        connectionDialog=new AlertDialog.Builder(this).setTitle(L10n.tr("连接提示")).setMessage(pendingConnectionMessage)
+-                .setNeutralButton(L10n.tr("复制最近故障信息"),(d,w)->copyDiagnostics(true)).setPositiveButton(L10n.tr("确定"),null).create();
++        final String lanReport = lastLanFailure;
++        String displayed = pendingConnectionMessage;
++        if (!lanReport.isEmpty()) displayed += "\n\n" + lanReport;
++        connectionDialog=new AlertDialog.Builder(this).setTitle(L10n.tr("连接提示")).setMessage(displayed)
++                .setNeutralButton(L10n.tr("复制最近故障信息"),null).setPositiveButton(L10n.tr("确定"),null).create();
+         connectionDialog.setOnDismissListener(dialog->connectionDialog=null);
+         pendingConnectionMessage="";connectionDialog.show();
++        TextView message = connectionDialog.findViewById(android.R.id.message);
++        if (message != null) message.setTextIsSelectable(true);
++        // Do not dismiss the error before the clipboard operation has completed.
++        connectionDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
++            if (!lanReport.isEmpty()) copyDiagnosticText(lanReport);
++            else copyDiagnostics(true);
++        });
+     }
+     private String id(){String value=remote.getText().toString().trim();return value.matches("[0-9 ]+")?value.replace(" ",""):value;}
+     static String formatId(String value) {
+@@ -955,6 +968,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private String expectedHostKey = "";
+     private void begin(String id,String secret,boolean saved,boolean viewOnly){
+         if (session != null) return;
++        lastLanFailure = "";
+         videoWidth=videoHeight=0;enteredPictureInPicture=false;
+         pictureInPicture.disconnect();updatePictureInPicture();
+         remoteServiceAvailable=false;
+@@ -1122,6 +1136,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         disconnectDialog.setCancelable(!pending);
+     }
+     private void end(String reason){
++        if (!reason.isEmpty() && session != null) lastLanFailure = session.lanFailureReport();
+         if (disconnectDialog != null) disconnectDialog.dismiss();
+         releaseKeys();
+         dismissWindowsUnlock();
+@@ -1889,13 +1904,27 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     @Override public void ended(String reason){
+         if(session!=null)end(reason);
+     }
++    private void copyDiagnosticText(String report) {
++        try {
++            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
++            if (clipboard == null) throw new IllegalStateException("clipboard unavailable");
++            clipboard.setPrimaryClip(ClipData.newPlainText("CrossDesk",
++                    "CrossDesk " + applicationVersion() + " (Android)\n" + report));
++            toast(L10n.tr("已复制到剪贴板"));
++        } catch (RuntimeException denied) {
++            toast(L10n.isChinese() ? "无法访问剪贴板；请长按选择故障文本手动复制。" :
++                    "Clipboard unavailable; select the error text to copy manually.");
++        }
++    }
+     void copyDiagnostics(boolean failure) {
+         String directory = new java.io.File(getNoBackupFilesDir(), "diagnostics").getAbsolutePath();
+-        String report = NativeSession.diagnosticReport(directory, host, port, failure);
+-        if (report.isEmpty()) { toast(L10n.tr("复制失败，请重试")); return; }
+-        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("CrossDesk",
+-                "CrossDesk " + applicationVersion() + " (Android)\n" + report));
+-        toast(L10n.tr("已复制到剪贴板"));
++        String report = "";
++        try { report = NativeSession.diagnosticReport(directory, host, port, failure); }
++        catch (RuntimeException ignored) {}
++        // Direct IP may have no signaling diagnostics at all.
++        if (report.isEmpty()) report = "No local signaling diagnostic record.\n"
++                + "If connecting by local IP this is expected; the error text can be selected separately.";
++        copyDiagnosticText(report);
+     }
+ 
+     @Override public void signalingEnded(String reason){
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
+index 4188ccf4..27a2212b 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
+@@ -413,6 +413,25 @@ final class NativeSession implements AutoCloseable {
+         if(!closed)main.postDelayed(this,1000);
+     }};
+     private final Runnable timeout;
++    private volatile String lanFailureCode = "unknown";
++    private volatile long lanStartedMs;
++    String lanFailureReport() {
++        if (!direct) return "";
++        String transport = "unavailable";
++        try {
++            android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
++            android.net.NetworkCapabilities caps = manager == null ? null : manager.getNetworkCapabilities(manager.getActiveNetwork());
++            if (caps != null) {
++                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) transport = "vpn";
++                else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) transport = "wifi";
++                else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) transport = "cellular";
++                else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) transport = "ethernet";
++                else transport = "other";
++            }
++        } catch (RuntimeException ignored) {}
++        return LanFailureDiagnostics.report(remote, lanFailureCode,
++                android.os.SystemClock.elapsedRealtime() - lanStartedMs, connected, transport);
++    }
+ 
+     NativeSession(Context context, String host, int port, String remote, String password, Listener listener) {
+         this.context = context.getApplicationContext(); this.listener = listener;
+@@ -424,9 +443,14 @@ final class NativeSession implements AutoCloseable {
+         forceRelay = settings.getBoolean(FORCE_RELAY_PREFERENCE, false);
+         proxyRemoteSession = settings.getBoolean(SESSION_PROXY_PREFERENCE, false);
+         signalingProxy = settings.getString(PROXY_PREFERENCE, "");
+-        timeout = () -> fail(remote.isEmpty() ? L10n.tr("服务器连接超时，请检查服务器地址和网络")
+-                : L10n.tr("连接超时，请检查设备 ID、服务器及远端在线状态"));
+         direct = remote.contains(":");
++        timeout = () -> {
++            if (direct) {
++                lanFailureCode = "handshake_timeout";
++                fail(LanFailureDiagnostics.hint(lanFailureCode, L10n.isChinese()));
++            } else fail(remote.isEmpty() ? L10n.tr("服务器连接超时，请检查服务器地址和网络")
++                : L10n.tr("连接超时，请检查设备 ID、服务器及远端在线状态"));
++        };
+         scope = host.toLowerCase(java.util.Locale.ROOT) + ":" + port;
+         secrets = new SecretStore(this.context);
+         resolutionStore = new RemoteResolutionStore(this.context);
+@@ -435,6 +459,7 @@ final class NativeSession implements AutoCloseable {
+     void start() {
+         if (started || closed) return;
+         started = true;
++        lanStartedMs = android.os.SystemClock.elapsedRealtime();
+         main.postDelayed(timeout, 40000);
+         execute(() -> {
+             try {
+@@ -444,7 +469,10 @@ final class NativeSession implements AutoCloseable {
+                 File logs = new File(context.getNoBackupFilesDir(), "logs");
+                 if (!logs.isDirectory() && !logs.mkdirs()) throw new IllegalStateException("Log directory unavailable");
+                 handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
+-                if (handle == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
++                if (handle == 0) {
++                    if (direct) lanFailureCode = "local_init_failed";
++                    fail(L10n.tr("原生连接初始化失败")); return;
++                }
+                 nFileDirectory(handle,new File(documents.directory,"received").getAbsolutePath());
+                 if (direct) join("");
+                 if (surface != null && surface.isValid()) nSurface(handle, surface);
+@@ -570,6 +598,8 @@ final class NativeSession implements AutoCloseable {
+                 } else if (type == 2) {
+                     int status = event.getInt("status");
+                     String detail = event.optString("detail");
++                    if (direct && event.has("diagnostic"))
++                        lanFailureCode = LanFailureDiagnostics.code(event.optString("diagnostic"));
+                     if (direct && detail.startsWith("HostKeyChanged:")) {
+                         ui(() -> { listener.hostKeyChanged(expectedKey,detail.substring(15)); close(); });
+                         return;
+@@ -590,10 +620,8 @@ final class NativeSession implements AutoCloseable {
+                         String[] reasons = {"", "", "", L10n.tr("连接已断开"), L10n.tr("连接失败"), L10n.tr("远端已关闭连接"),
+                                 L10n.tr("远端密码错误"), L10n.tr("找不到该设备 ID"), L10n.tr("远端当前不可用"), L10n.tr("无法通过代理取得中继地址")};
+                         if (remoteUnresponsive && status == 8) fail(L10n.tr("对端未响应，请确认设备在线后重试。"));
+-                        else if (direct && status == 4) {
+-                            String[] lines = (detail.isEmpty() ? "IP 直连失败，请检查电脑的直连地址和网络。" : detail).split("\n");
+-                            for (int i = 0; i < lines.length; i++) lines[i] = L10n.tr(lines[i]);
+-                            fail(String.join("\n", lines));
++                        else if (direct && (status == 4 || status == 5 || status == 8)) {
++                            fail(LanFailureDiagnostics.hint(lanFailureCode, L10n.isChinese()));
+                         }
+                         else fail(status >= 0 && status < reasons.length ? reasons[status] : L10n.tr("连接已结束"));
+                     }
+diff --git a/apps/android/native/rtc_bridge.cpp b/apps/android/native/rtc_bridge.cpp
+index 4a65d612..12a39ac3 100644
+--- a/apps/android/native/rtc_bridge.cpp
++++ b/apps/android/native/rtc_bridge.cpp
+@@ -335,9 +335,28 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
+       s->Event(14, data, size);
+       return;
+     }
++    // This notice is delivered by the existing encrypted control stream. It
++    // communicates the host's rejection; it does not admit an untrusted client.
++    const bool lan = s->remote.find(':') != std::string::npos;
++    if (lan && size <= 2048 && std::string_view(data, size).find("device_trust_rejected") != std::string_view::npos) {
++      auto notice = json::parse(data, data + size, nullptr, false);
++      if (notice.is_object() && notice.value("type", json()) == "device_trust_rejected") {
++        if (notice.value("reason", json()) == "public_key_not_trusted")
++          s->Event(2, {{"status", MiniRtcConnectionFailed}, {"diagnostic", "trust_required"}});
++        return;
++      }
++    }
+     const auto response = s->windows_unlock.Handle(std::string_view(data, size), *s->trust,
+         s->controller_login.substr(2), "CrossDesk Android", s->direct);
+-    if (!response.reply.empty()) s->Send(kControlStream, response.reply);
++    if (!response.reply.empty()) {
++      if (lan) {
++        auto proof = json::parse(response.reply, nullptr, false);
++        if (proof.is_object() && proof.value("type", json()) == "device_trust_proof") {
++          proof["supports_rejection_notice"] = true;
++          s->Send(kControlStream, proof.dump());
++        } else s->Send(kControlStream, response.reply);
++      } else s->Send(kControlStream, response.reply);
++    }
+     if (!response.event.empty())
+       s->Event(13, {{"state", response.event}, {"target", response.target}, {"blank", response.allow_blank}});
+     if (response.consumed) return;
+@@ -650,6 +669,10 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
+     return s->direct.Start(s->controller, s->remote, String(env, password),
+         String(env, expectedKey), saved, [s](MiniRtcConnectionStatus status, const std::string& detail) {
+           s->Event(2, {{"status", status}, {"detail", detail}});
++        }, {}, [s](MiniRtcConnectionStatus status, const std::string& detail, const char* code) {
++          // Existing host-key continuity prompt still uses the actual pin, but
++          // the copyable report is built exclusively from the safe code field.
++          s->Event(2, {{"status", status}, {"detail", detail}, {"diagnostic", code}});
+         });
+   }
+   if (MiniRtcInit(s->controller) != 0) return false;
+diff --git a/apps/android/test/verify_apk.py b/apps/android/test/verify_apk.py
+index 0624e1e1..b7a5322c 100644
+--- a/apps/android/test/verify_apk.py
++++ b/apps/android/test/verify_apk.py
+@@ -9,10 +9,10 @@ import subprocess
+ import zipfile
+ 
+ 
+-def verify_package_version(badging, version_name, version_code):
++def verify_package_version(badging, version_name, version_code, package_name='cn.crossdesk.mobile'):
+     package = next((line for line in badging.splitlines() if line.startswith('package: ')), '')
+     attributes = dict(re.findall(r"(\w+)='([^']*)'", package))
+-    expected = {'name': 'cn.crossdesk.mobile', 'versionName': version_name, 'versionCode': str(version_code)}
++    expected = {'name': package_name, 'versionName': version_name, 'versionCode': str(version_code)}
+     for key, value in expected.items():
+         if attributes.get(key) != value:
+             raise ValueError(f'Unexpected APK {key}: expected {value!r}, got {attributes.get(key)!r}')
+@@ -56,11 +56,12 @@ if __name__ == '__main__':
+     parser.add_argument('--aapt2', type=Path)
+     parser.add_argument('--version-name')
+     parser.add_argument('--version-code', type=int)
++    parser.add_argument('--package-name', default='cn.crossdesk.mobile')
+     args = parser.parse_args()
+     if any(value is not None for value in (args.aapt2, args.version_name, args.version_code)):
+         if any(value is None for value in (args.aapt2, args.version_name, args.version_code)):
+             parser.error('--aapt2, --version-name and --version-code must be supplied together')
+         badging = subprocess.check_output([str(args.aapt2), 'dump', 'badging', str(args.apk)], text=True)
+-        verify_package_version(badging, args.version_name, args.version_code)
++        verify_package_version(badging, args.version_name, args.version_code, args.package_name)
+         print(f'PASS: {args.apk.name}: versionName={args.version_name}, versionCode={args.version_code}')
+     verify(args.apk)
+diff --git a/libs/controller/include/mobile_direct_connection.h b/libs/controller/include/mobile_direct_connection.h
+index ebe43ed4..dbb90e5f 100644
+--- a/libs/controller/include/mobile_direct_connection.h
++++ b/libs/controller/include/mobile_direct_connection.h
+@@ -29,9 +29,12 @@ class DirectConnection {
+       std::function<void(MiniRtcConnectionStatus, const std::string&)>;
+   // Native automation consumes the protocol reason before mobile localization.
+   using Closed = std::function<void(const std::string&)>;
++  // Local diagnostic extension: an optional classified failure notification.
++  // It does not change any LAN messages, trust policy or authentication.
++  using DetailedFailure = std::function<void(MiniRtcConnectionStatus, const std::string&, const char*)>;
+   bool Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
+              const std::string& password, const std::string& expected_key,
+-             bool saved, Notify notify, Closed closed = {});
++             bool saved, Notify notify, Closed closed = {}, DetailedFailure detailed_failure = {});
+   bool Status(MiniRtcConnectionStatus status);
+   std::string RemotePeerId() const;
+   std::string UnlockChannelBinding() const;
+diff --git a/libs/controller/include/netherdesk_lan_failure.h b/libs/controller/include/netherdesk_lan_failure.h
+new file mode 100644
+index 00000000..520b48d7
+--- /dev/null
++++ b/libs/controller/include/netherdesk_lan_failure.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++#include <string_view>
++
++namespace crossdesk::mobile_controller {
++// Only constant public codes leave the local connection manager. Raw system
++// errors, addresses, peer messages, passwords and identity material never do.
++inline const char* NetherDeskLanFailure(std::string_view reason) {
++  if (reason == "DirectPortUnreachable") return "tcp_unreachable";
++  if (reason == "ConnectionFailed" || reason.substr(0,17) == "ConnectionFailed:" ||
++      reason == "ConnectionTimeout") return "tcp_or_tls_failed";
++  if (reason == "IceConnectionTimeout") return "udp_negotiation_timeout";
++  if (reason == "UnsupportedNetworkPath" || reason == "NetworkPolicyFailed") return "network_path_rejected";
++  if (reason == "InvalidCertificate" || reason == "FingerprintMissing" ||
++      reason == "FingerprintMismatch" || reason == "HostKeyChanged") return "identity_verification_failed";
++  if (reason == "LocalNameFailed" || reason == "LocalNameTimeout" || reason == "DnsFailed" ||
++      reason == "DnsTimeout" || reason == "DnsNoUsableAddress") return "name_resolution_failed";
++  if (reason == "InvalidCredentials" || reason == "CredentialsChanged") return "credentials_rejected";
++  if (reason == "AuthenticationRateLimited" || reason == "Busy") return "host_busy";
++  if (reason == "DtlsHandshakeFailed" || reason == "SrtpInstallFailed" ||
++      reason == "SrtpKeyExportFailed" || reason == "RequiredCryptoUnsupported" ||
++      reason == "SecureTransportFailed") return "secure_transport_failed";
++  if (reason == "InvalidSignal" || reason == "IncompatibleProtocol" || reason == "SignalSendFailed")
++    return "incompatible_or_interrupted_handshake";
++  if (reason == "Timeout" || reason == "HeartbeatTimeout") return "handshake_timeout";
++  if (reason == "RemoteClosed" || reason == "ConnectionClosed") return "remote_closed";
++  if (reason == "PeerPreparationFailed") return "peer_preparation_failed";
++  return "unknown";
++}
++}  // namespace
+diff --git a/libs/controller/src/mobile_direct_connection.cpp b/libs/controller/src/mobile_direct_connection.cpp
+index 9a8ccaf2..88f20278 100644
+--- a/libs/controller/src/mobile_direct_connection.cpp
++++ b/libs/controller/src/mobile_direct_connection.cpp
+@@ -1,4 +1,5 @@
+ #include "mobile_direct_connection.h"
++#include "netherdesk_lan_failure.h"
+ 
+ #include <cstdio>
+ #include <thread>
+@@ -49,7 +50,7 @@ bool DirectConnection::ValidFingerprint(const std::string& fingerprint) {
+ bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
+                              const std::string& password,
+                              const std::string& expected_key, bool saved,
+-                             Notify notify, Closed closed) {
++                             Notify notify, Closed closed, DetailedFailure detailed_failure) {
+   if (!peer || impl_->worker.joinable() || !lan::ValidPassword(password)) return false;
+   try {
+     impl_->stopping = false;
+@@ -58,7 +59,7 @@ bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
+     hooks.connected = [notify](const auto& session) {
+       notify(MiniRtcConnectionConnected, session->channel->peer_fingerprint);
+     };
+-    hooks.closed = [this, notify, closed](const auto& session) {
++    hooks.closed = [this, notify, closed, detailed_failure](const auto& session) {
+       if (impl_->stopping) return;
+       const auto& reason = session->error;
+       if (closed) {
+@@ -95,7 +96,8 @@ bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
+         detail = "HostKeyChanged:" + session->observed_host_key;
+       else
+         detail.clear();
+-      notify(status, detail);
++      if (detailed_failure) detailed_failure(status, detail, NetherDeskLanFailure(reason));
++      else notify(status, detail);
+     };
+     hooks.error = [](const auto&) {};
+     hooks.diagnostic = [](const std::string& line) {
