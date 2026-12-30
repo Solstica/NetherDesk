@@ -1,8 +1,16 @@
 diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
-index 3a34c1c7..1d2d75ba 100644
+index 3a34c1c7..e5a7120b 100644
 --- a/apps/desktop/src/config_center/config_center.cpp
 +++ b/apps/desktop/src/config_center/config_center.cpp
-@@ -156,6 +156,16 @@ int ConfigCenter::Load(LoadMode mode) {
+@@ -143,6 +143,7 @@ std::vector<ConfigCenter::StartingBitrateCorrection> ConfigCenter::TakeInvalidSt
+ }
+ 
+ int ConfigCenter::Load(LoadMode mode) {
++  netherdesk_trust_setup_pending_ = false;
+   ini_->invalid_start_bitrates.clear();
+   SI_Error rc = ini_->LoadFile(config_path_.c_str());
+   if (rc < 0) {
+@@ -156,6 +157,20 @@ int ConfigCenter::Load(LoadMode mode) {
        LOG_ERROR("Cannot read existing configuration; disabling ID connections and clipboard sync and restricting LAN access");
        return -1;
      }
@@ -12,6 +20,10 @@ index 3a34c1c7..1d2d75ba 100644
 +    enable_ip_direct_ = true;
 +    ip_direct_only_.store(true);
 +    trusted_devices_only_.store(true);
++    // A fresh restricted profile has no key/list yet. Persist a one-time
++    // bootstrap marker so even a process restart between Save and GUI startup
++    // can create a new empty (deny-all) trust store through upstream's API.
++    netherdesk_trust_setup_pending_ = true;
 +    clipboard_sync_enabled_.store(false);
 +    save_remote_previews_.store(false);
 +    auto_download_updates_ = false;
@@ -19,3 +31,102 @@ index 3a34c1c7..1d2d75ba 100644
      if (mode == LoadMode::RepairFile) Save();
      return -1;
    }
+@@ -365,6 +380,7 @@ int ConfigCenter::Load(LoadMode mode) {
+   trusted_devices_only_.store(
+       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
+       ini_->GetBoolValue(section_, "trusted_devices_only", true));
++  netherdesk_trust_setup_pending_ = ini_->GetBoolValue(section_, "netherdesk_trust_setup_pending", false);
+   save_remote_previews_.store(
+       ini_->GetBoolValue(section_, "save_remote_previews", true));
+   pause_video_when_minimized_.store(
+@@ -577,6 +593,7 @@ int ConfigCenter::Save() {
+   ini_->SetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode()));
+   ini_->SetBoolValue(section_, "enable_roughtime", IsRoughtimeEnabled());
+   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
++  ini_->SetBoolValue(section_, "netherdesk_trust_setup_pending", netherdesk_trust_setup_pending_);
+   ini_->SetBoolValue(section_, "save_remote_previews",
+                     save_remote_previews_.load());
+   ini_->SetBoolValue(section_, "pause_video_when_minimized",
+@@ -1255,6 +1272,12 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
+   return 0;
+ }
+ bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
++int ConfigCenter::CompleteNetherDeskTrustSetup() {
++  if (!netherdesk_trust_setup_pending_) return 0;
++  if (StoreValues({{"netherdesk_trust_setup_pending", "false"}}) != 0) return -1;
++  netherdesk_trust_setup_pending_ = false;
++  return 0;
++}
+ 
+ int ConfigCenter::SetAutoSwitchMicrophoneInput(bool enabled) {
+   if (AutoSwitchMicrophoneInput() == enabled) return 0;
+diff --git a/apps/desktop/src/config_center/config_center.h b/apps/desktop/src/config_center/config_center.h
+index 64f27817..744f09b3 100644
+--- a/apps/desktop/src/config_center/config_center.h
++++ b/apps/desktop/src/config_center/config_center.h
+@@ -232,6 +232,9 @@ class ConfigCenter {
+   bool IsLockOnDisconnect() const;
+   KeepAwakeMode GetKeepAwakeMode() const { return keep_awake_.load(); }
+   bool IsTrustedDevicesOnly() const;
++  // NetherDesk keeps access restricted during the first-run trust bootstrap.
++  bool IsNetherDeskTrustSetupPending() const { return netherdesk_trust_setup_pending_; }
++  int CompleteNetherDeskTrustSetup();
+   bool IsSaveRemotePreviews() const;
+   bool IsPauseVideoWhenMinimized() const;
+   // Legacy default for DeskHub and devices without a toolbar preference.
+@@ -318,6 +321,7 @@ class ConfigCenter {
+   std::atomic<KeepAwakeMode> keep_awake_{KeepAwakeMode::off};
+   std::atomic<bool> roughtime_enabled_{false};
+   std::atomic<bool> trusted_devices_only_{false};
++  bool netherdesk_trust_setup_pending_ = false;
+   std::atomic<bool> save_remote_previews_{true};
+   std::atomic<bool> pause_video_when_minimized_{true};
+   std::atomic<bool> use_remote_cursor_{true};
+diff --git a/apps/desktop/src/gui/runtime/device_trust_runtime.cpp b/apps/desktop/src/gui/runtime/device_trust_runtime.cpp
+index 1f7a2a66..c6b5ca04 100644
+--- a/apps/desktop/src/gui/runtime/device_trust_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/device_trust_runtime.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/gui_runtime.h"
++#include "netherdesk_trust_setup.h"
+ 
+ #include <string_view>
+ 
+@@ -13,8 +14,7 @@
+ namespace crossdesk {
+ void GuiRuntime::InitializeTrustedDevices(const std::filesystem::path& directory) {
+   try {
+-    trusted_devices_ = std::make_unique<TrustedDevices>(
+-        directory, cache_path_, config_center_ && config_center_->IsTrustedDevicesOnly());
++    trusted_devices_ = InitializeNetherDeskTrustStore(config_center_.get(), directory, cache_path_);
+   } catch (const std::exception& error) {
+     LOG_ERROR("Cannot load trusted devices: {}", error.what());
+     // The independent persisted switch stays enabled on identity/store failure.
+diff --git a/apps/desktop/src/gui/runtime/netherdesk_trust_setup.h b/apps/desktop/src/gui/runtime/netherdesk_trust_setup.h
+new file mode 100644
+index 00000000..d2175b73
+--- /dev/null
++++ b/apps/desktop/src/gui/runtime/netherdesk_trust_setup.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++#include "config_center.h"
++#include "trusted_devices.h"
++#include <stdexcept>
++
++namespace crossdesk {
++// Cold-start only; also used by the regression harness. The configured trust
++// restriction is never changed. Existing/corrupt stores still pass upstream's
++// key/list consistency and private-file checks. Pending is cleared only after
++// both upstream trust files have been durably created/reopened.
++inline std::unique_ptr<TrustedDevices> InitializeNetherDeskTrustStore(
++    ConfigCenter* config, const std::filesystem::path& directory,
++    const std::filesystem::path& cache) {
++  const bool pending = config && config->IsNetherDeskTrustSetupPending();
++  const bool restricted = config && config->IsTrustedDevicesOnly();
++  auto store = std::make_unique<TrustedDevices>(directory, cache, restricted && !pending);
++  if (pending && config->CompleteNetherDeskTrustSetup() != 0)
++    throw std::runtime_error("Unable to finish first-time trust setup; retry startup");
++  return store;
++}
++}
