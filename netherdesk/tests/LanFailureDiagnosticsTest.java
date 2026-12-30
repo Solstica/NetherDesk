@@ -2,9 +2,9 @@ package cn.crossdesk.mobile;
 final class LanFailureDiagnosticsTest {
     static void check(boolean passed) { if(!passed) throw new AssertionError(); }
     public static void main(String[] args) {
-        String ipv4=LanFailureDiagnostics.report("10.125.182.16:52888","tcp_or_tls_failed",43,false,"wifi");
+        String ipv4=LanFailureDiagnostics.report("192.0.2.44:52888","tcp_or_tls_failed",43,false,"wifi");
         check(ipv4.contains("address_family=ipv4")&&ipv4.contains("port=52888")&&ipv4.contains("code=tcp_or_tls_failed"));
-        check(!ipv4.contains("10.125.182.16"));
+        check(!ipv4.contains("192.0.2.44"));
         String v6=LanFailureDiagnostics.report("[fe80::dead:beef%4]:52888","udp_negotiation_timeout",52,false,"cellular");
         check(v6.contains("address_family=ipv6")&&!v6.contains("dead:beef"));
         String poison=LanFailureDiagnostics.report("user-secret.example:65536","secret-password",0,false,"SSID:secret");
