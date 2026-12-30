@@ -1,6 +1,6 @@
 # NetherDesk
 
-为「Android 手机 / 平板＋实体键鼠 → 自己的 Windows 电脑」做的开源远控工程。主攻低延迟串流和网络传输。鼠标、键盘、DPI 沿用 CrossDesk 并做回归，不重写已有功能。**目前为开发源码，没有 NetherDesk 安装包，没有异网延迟或画质胜出的实测结论。**
+为「Android 手机 / 平板＋实体键鼠 → 自己的 Windows 电脑」做的开源远控工程。主攻低延迟串流和网络传输。鼠标、键盘、DPI 沿用 CrossDesk 并做回归，不重写已有功能。**第一批 Windows x64 便携与 Android arm64 调试测试包已构建并校验；尚无真机异网延迟或画质胜出的实测结论。**
 
 ## 当前主线：网络与跟手性
 
@@ -10,7 +10,7 @@
 
 ## 开发测试包
 
-开发版由 [GitHub Actions](https://github.com/Solstica/NetherDesk/actions/workflows/build-dev.yml) 从固定源码构建 Windows x64 便携 ZIP 和 Android arm64 Debug APK。只有工作流成功并实际产出、校验通过的工件才可供试用；不是官方签名发布。可查看 [首次构建](https://github.com/Solstica/NetherDesk/actions/runs/52719823937) 与 [同网、异网 A/B、UU 对照使用指南](netherdesk/TRY_DEV.md)。
+开发版由 [GitHub Actions](https://github.com/Solstica/NetherDesk/actions/workflows/build-dev.yml) 从固定源码构建 Windows x64 便携 ZIP 和 Android arm64 Debug APK。两个平台首次构建已成功；不是官方签名发布。查看 [独立校验及 SHA-256](netherdesk/BUILD_RESULTS.md)、[首次构建](https://github.com/Solstica/NetherDesk/actions/runs/52719823937) 与 [同网、异网 A/B、UU 对照使用指南](netherdesk/TRY_DEV.md)。
 
 ## 从 Git 开始
 
