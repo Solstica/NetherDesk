@@ -13,7 +13,7 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False):
     # Never update or remove an existing checkout. A failed run is inspectable.
     dest = dest.resolve()
     if dest == HERE or HERE in dest.parents or dest == HERE.parent:
@@ -56,15 +56,18 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
         header="src/transport/netherdesk_wan_admission.h"
         shutil.copy2(HERE/"wan_admission.h",dest/path/header)
         git(dest/path,"add","--",header)
-    if lan_diagnostics or keyboard_shortcuts or workstation_controls:
+    if lan_diagnostics or keyboard_shortcuts or workstation_controls or keyboard_redirection:
         git(dest,"apply","--check",HERE/"lan-diagnostics.patch")
         git(dest,"apply","--index",HERE/"lan-diagnostics.patch")
-    if keyboard_shortcuts or workstation_controls:
+    if keyboard_shortcuts or workstation_controls or keyboard_redirection:
         git(dest,"apply","--check",HERE/"keyboard-shortcuts.patch")
         git(dest,"apply","--index",HERE/"keyboard-shortcuts.patch")
-    if workstation_controls:
+    if workstation_controls or keyboard_redirection:
         git(dest,"apply","--check",HERE/"workstation-controls.patch")
         git(dest,"apply","--index",HERE/"workstation-controls.patch")
+    if keyboard_redirection:
+        git(dest,"apply","--check",HERE/"keyboard-redirection.patch")
+        git(dest,"apply","--index",HERE/"keyboard-redirection.patch")
     # Keep references but do not activate upstream CI, signing, sponsorship or release jobs.
     (dest/"upstream").mkdir()
     git(dest, "mv", ".github/workflows", "upstream/workflows")
@@ -95,8 +98,9 @@ def main():
                         help="apply Android LAN diagnostic fixes and side-by-side debug package")
     parser.add_argument("--keyboard-shortcuts", action="store_true", help="apply Android debug-only scoped Alt+Tab capture on top of LAN diagnostics")
     parser.add_argument("--workstation-controls", action="store_true", help="apply compact controls, manual clipboard default and three-state presence on top of keyboard experiment")
+    parser.add_argument("--keyboard-redirection", action="store_true", help="apply generalized scoped keyboard redirection on top of the workstation controls")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0

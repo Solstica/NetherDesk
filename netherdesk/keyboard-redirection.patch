@@ -1,0 +1,871 @@
+diff --git a/apps/android/app/build.gradle b/apps/android/app/build.gradle
+index c33a3671..57333419 100644
+--- a/apps/android/app/build.gradle
++++ b/apps/android/app/build.gradle
+@@ -26,7 +26,7 @@ android {
+     sourceSets.androidTest.java.srcDirs = ['../test/android/java']
+     sourceSets.androidTest.assets.srcDirs = ['../test/android/assets']
+     buildTypes {
+-        debug { applicationIdSuffix '.netherdeskworkstation' }
++        debug { applicationIdSuffix '.netherdeskredirect' }
+         release { minifyEnabled = false }
+     }
+     packaging.jniLibs.useLegacyPackaging = false
+diff --git a/apps/android/app/src/debug/AndroidManifest.xml b/apps/android/app/src/debug/AndroidManifest.xml
+index 8d5a8599..30cb0711 100644
+--- a/apps/android/app/src/debug/AndroidManifest.xml
++++ b/apps/android/app/src/debug/AndroidManifest.xml
+@@ -1,5 +1,5 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+-    <application android:label="NetherDesk Workstation Test" tools:replace="android:label">
++    <application android:label="NetherDesk Keyboard Redirect Test" tools:replace="android:label">
+         <service android:name=".RemoteShortcutCaptureService" android:exported="true"
+             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+             android:label="@string/netherdesk_shortcut_service_label">
+diff --git a/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml b/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml
+index d0235b21..4e1de1f3 100644
+--- a/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml
++++ b/apps/android/app/src/debug/res/values-zh/netherdesk_shortcut_strings.xml
+@@ -1,4 +1,4 @@
+ <resources>
+-    <string name="netherdesk_shortcut_service_label">NetherDesk Workstation Alt+Tab 接管（实验）</string>
+-    <string name="netherdesk_shortcut_service_description">仅当 Windows 远程会话在前台且您主动开启 Alt+Tab 接管时请求按键过滤。不读取屏幕内容、记录按键或读取文本；其他按键不拦截。可随时在此关闭权限。</string>
++    <string name="netherdesk_shortcut_service_label">NetherDesk 键盘接管（实验）</string>
++    <string name="netherdesk_shortcut_service_description">非辅助工具的可选实验功能。仅在主动开启的前台 Windows 会话中尝试转发实体键盘标准组合键，不读取屏幕、不记录按键、不额外联网。普通文字走原输入路径。按 Ctrl+Alt+Esc 或点击提示退出；也可在此关闭权限。</string>
+ </resources>
+diff --git a/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml b/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml
+index 525f3732..f5f4ceba 100644
+--- a/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml
++++ b/apps/android/app/src/debug/res/values/netherdesk_shortcut_strings.xml
+@@ -1,4 +1,4 @@
+ <resources>
+-    <string name="netherdesk_shortcut_service_label">NetherDesk Workstation Alt+Tab (experimental)</string>
+-    <string name="netherdesk_shortcut_service_description">Optional key filter only while a Windows remote session is in the foreground and Alt+Tab capture is explicitly armed. Does not retrieve screen content, record keys or read text. Other keys are not intercepted. Disable here at any time.</string>
++    <string name="netherdesk_shortcut_service_label">NetherDesk keyboard redirection (experimental)</string>
++    <string name="netherdesk_shortcut_service_description">Optional non-accessibility-tool experimental filtering of standard external-keyboard shortcuts only during an explicitly armed foreground Windows session. Does not retrieve screen content, record keys or create additional network transfers. Ordinary text uses the normal app input. Exit with Ctrl+Alt+Esc or the visible indicator; disable the permission here at any time.</string>
+ </resources>
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+index fbfe1ef4..b9834fa2 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+@@ -116,8 +116,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private String signalingServer="", localIdentity="", signalError="";
+     private int signalState=-1;
+     private boolean foreground, resumed;
+-    private boolean keyboardCaptureRequested;
+-    private boolean legacyAltTabArmed;
++    private boolean keyboardCaptureRequested, shortcutFilterRequested;
++    private boolean keyboardRedirectArmed;
+     private boolean mouseBackAsRightClick;
+     private boolean pictureInPictureUi;
+     private boolean enteredPictureInPicture;
+@@ -164,6 +164,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private void loadKeyboardMapping() {
+         String profile = preferences.getString(mappingKey(true), preferences.getString(mappingKey(false), ""));
+         if (profile.equals(keyboardProfile)) return;
++        stopKeyboardRedirect();
+         releaseKeys();
+         keyboardProfile = profile;
+         mappedKeys.clear();
+@@ -185,13 +186,17 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     }, this::sendText);
+     private final InputManager.InputDeviceListener inputDevices = new InputManager.InputDeviceListener() {
+         @Override public void onInputDeviceAdded(int id) {}
+-        @Override public void onInputDeviceChanged(int id) { physicalKeyboard.releaseDevice(id); RemoteShortcutCaptureService.releaseDevice(MainActivity.this, id); }
++        @Override public void onInputDeviceChanged(int id) { physicalKeyboard.releaseDevice(id); }
+         @Override public void onInputDeviceRemoved(int id) {
+             physicalKeyboard.releaseDevice(id);
+-            RemoteShortcutCaptureService.releaseDevice(MainActivity.this, id);
+             if (video != null) video.inputDeviceRemoved(id);
+         }
+     };
++    private final BroadcastReceiver keyboardScreenOff=new BroadcastReceiver(){
++        @Override public void onReceive(Context context,Intent intent){
++            if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction()))stopKeyboardRedirect();
++        }
++    };
+     private Runnable backAction;
+ 
+     @Override public void onCreate(Bundle state){
+@@ -208,6 +213,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         getSystemService(android.net.ConnectivityManager.class).registerDefaultNetworkCallback(signalingNetwork);
+         ui=new MobileUi(this);history=new RecentConnections(this);
+         pageHost=new PageHost(ui);setContentView(pageHost);
++        if (Build.VERSION.SDK_INT>=33) registerReceiver(keyboardScreenOff,new IntentFilter(Intent.ACTION_SCREEN_OFF),RECEIVER_NOT_EXPORTED);
++        else registerReceiver(keyboardScreenOff,new IntentFilter(Intent.ACTION_SCREEN_OFF));
+         if (Build.VERSION.SDK_INT>=35) {
+             // The decor reads the theme's contrast policy during setContentView.
+             getWindow().setNavigationBarContrastEnforced(false);
+@@ -1056,15 +1063,15 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+                         || !session.privacyScreen.isUserDesktop() || session.privacyScreen.unlockNotice) return;
+                 sendDisplayResolution(displayResolutions.beginScale(selectedDisplay, percent, false));
+             }
+-            public boolean showLegacyAltTab() {
+-                return BuildConfig.DEBUG && !systemKeyboardCaptureAvailable() && "windows".equals(hostPlatform)
++            public boolean showKeyboardRedirect() {
++                return BuildConfig.DEBUG && "windows".equals(hostPlatform)
+                         && session != null && !session.isViewOnly();
+             }
+-            public boolean legacyAltTabArmed() { return legacyAltTabArmed; }
+-            public void toggleLegacyAltTab() { MainActivity.this.toggleLegacyAltTab(); }
++            public boolean keyboardRedirectArmed() { return keyboardRedirectArmed; }
++            public void toggleKeyboardRedirect() { MainActivity.this.toggleKeyboardRedirect(); }
+             public void shortcutContextChanged() { syncKeyboardCapture(); }
+             public void viewOnlyChanged(boolean viewOnly) {
+-                if (viewOnly) stopLegacyAltTab();
++                if (viewOnly) stopKeyboardRedirect();
+                 updateClipboardFocus();
+                 if (!viewOnly) scheduleDisplayFollow();
+             }
+@@ -1147,7 +1154,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         disconnectDialog.setCancelable(!pending);
+     }
+     private void end(String reason){
+-        stopLegacyAltTab();
++        stopKeyboardRedirect();
+         if (!reason.isEmpty() && session != null) lastLanFailure = session.lanFailureReport();
+         if (disconnectDialog != null) disconnectDialog.dismiss();
+         releaseKeys();
+@@ -2113,6 +2120,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     @Override public void windowsUnlockChanged() {
+         NativeSession current = session;
+         if (current == null || !current.hasWindowsUnlockOffer()) { dismissWindowsUnlock(); return; }
++        stopKeyboardRedirect();
+         if (windowsUnlockDialog != null || !ready || !foreground || !resumed || pictureInPictureUi ||
+                 isInPictureInPictureMode() || current.isViewOnly() || !hasNetworkConsent() || isFinishing()) return;
+         if (current.trySavedWindowsUnlock()) return;
+@@ -2202,6 +2210,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         if (controls != null) controls.refreshSessionControls();
+     }
+     @Override public void privacyChanged() {
++        if(session!=null&&(!session.privacyScreen.isUserDesktop()||session.privacyScreen.unlockNotice
++                ||session.privacyScreen.remotePaused))stopKeyboardRedirect();
+         if (controls != null && session != null) controls.privacyScreen(session.privacyScreen);
+         if (!ready || session == null || !session.privacyScreen.unlockNotice) {
+             dismissPrivacyUnlockDialog(); return;
+@@ -2258,77 +2268,146 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+                 !isInPictureInPictureMode() && privacyUnlockDialog == null && windowsUnlockDialog == null && hasWindowFocus();
+     }
+ 
+-    private boolean systemKeyboardCaptureAvailable() {
++    private boolean nativeKeyboardApiAvailable() {
+         return Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1;
+     }
+-    // The service checks this live predicate again on every intercepted Tab.
+-    boolean legacyAltTabEligible() {
+-        View focus = getCurrentFocus();
+-        return BuildConfig.DEBUG && legacyAltTabArmed && !isFinishing() && !isDestroyed() && !systemKeyboardCaptureAvailable()
+-                && acceptsRemoteKeys() && "windows".equals(hostPlatform)
+-                && controls != null && !controls.menuOpen() && !isInMultiWindowMode()
+-                && !mappingEnabled() && !(focus instanceof EditText);
+-    }
+-    boolean sendLegacyAltTab(boolean reverse) {
+-        return legacyAltTabEligible() && physicalKeyboard.sendSystemAltTab(reverse);
+-    }
+-    void legacyAltTabServiceStopped() {
+-        stopLegacyAltTab();
+-        releaseKeys();
++    private boolean systemKeyboardCaptureAvailable() {
++        return nativeKeyboardApiAvailable() &&
++                checkSelfPermission("android.permission.CAPTURE_KEYBOARD")==android.content.pm.PackageManager.PERMISSION_GRANTED;
++    }
++    private boolean captureContextAvailable() {
++        View focus=getCurrentFocus();
++        android.app.KeyguardManager keyguard=getSystemService(android.app.KeyguardManager.class);
++        android.os.PowerManager power=getSystemService(android.os.PowerManager.class);
++        boolean localEditor=focus instanceof EditText &&
++                (!(focus instanceof RemoteKeyboardInput) || ((RemoteKeyboardInput)focus).isAcceptingInput());
++        android.view.accessibility.AccessibilityManager accessibility=getSystemService(android.view.accessibility.AccessibilityManager.class);
++        boolean hostDesktop=session!=null&&session.privacyScreen.isUserDesktop()
++                && !session.privacyScreen.unlockNotice && !session.privacyScreen.remotePaused;
++        return RemoteShortcutPolicy.contextEligible(BuildConfig.DEBUG,!isFinishing()&&!isDestroyed(),
++                acceptsRemoteKeys(),hasNetworkConsent(),"windows".equals(hostPlatform),controls!=null,
++                isInMultiWindowMode(),mappingEnabled(),localEditor,hostDesktop,keyguard!=null&&!keyguard.isDeviceLocked(),
++                power!=null&&power.isInteractive(),accessibility==null||accessibility.isTouchExplorationEnabled());
++    }
++    boolean legacyKeyboardEligible() {
++        return RemoteShortcutPolicy.legacyEligible(keyboardRedirectArmed,systemKeyboardCaptureAvailable(),
++                captureContextAvailable(),controls==null||controls.menuOpen());
++    }
++    private static boolean hardwareKeyboard(KeyEvent event) {
++        InputDevice device=event.getDevice();
++        return device!=null && !device.isVirtual() && (event.getFlags()&KeyEvent.FLAG_SOFT_KEYBOARD)==0
++                && event.isFromSource(InputDevice.SOURCE_KEYBOARD);
+     }
+-    private void stopLegacyAltTab() {
+-        legacyAltTabArmed = false;
+-        RemoteShortcutCaptureService.update(this, false);
+-        if (controls != null) controls.setLegacyAltTabIndicator(false);
++    private static int shortcutMask(KeyEvent event){
++        return (event.isShiftPressed()?RemoteShortcutPolicy.SHIFT:0)|
++                (event.isCtrlPressed()?RemoteShortcutPolicy.CTRL:0)|
++                (event.isAltPressed()?RemoteShortcutPolicy.ALT:0)|
++                (event.isMetaPressed()?RemoteShortcutPolicy.WIN:0);
++    }
++    boolean localKeyboardExit(KeyEvent event) {
++        return hardwareKeyboard(event) && event.getKeyCode()==KeyEvent.KEYCODE_ESCAPE &&
++                RemoteShortcutPolicy.exit(27,shortcutMask(event));
++    }
++    void exitKeyboardRedirect(){stopKeyboardRedirect();}
++    boolean redirectSystemShortcut(KeyEvent event) {
++        if(!legacyKeyboardEligible()||!hardwareKeyboard(event))return false;
++        int vk=KeyMap.windowsCode(event.getKeyCode()),mask=shortcutMask(event)
++                |physicalKeyboard.capturedModifierMask(event.getDeviceId());
++        boolean special=(event.getMetaState()&(KeyEvent.META_SYM_ON|KeyEvent.META_FUNCTION_ON))!=0;
++        // Preserve right-Alt layout characters; this uses the same local
++        // character-layout predicate as ordinary physical keyboard dispatch.
++        boolean altGr=event.isAltPressed() && !event.isCtrlPressed() && !event.isMetaPressed()
++                && physicalKeyboard.layoutChord(event);
++        boolean allowed=RemoteShortcutPolicy.allowed(vk,mask,special,altGr);
++        // The ledger handles matching key-up/repeat even if modifiers changed.
++        return physicalKeyboard.systemShortcut(event,mask,allowed);
++    }
++    void keyboardRedirectServiceStopped() {stopKeyboardRedirect();}
++    private boolean requestNativeKeyboardCapture(boolean wanted) {
++        if(keyboardCaptureRequested==wanted)return true;
++        if(!nativeKeyboardApiAvailable())return !wanted;
++        try {
++            Window window=getWindow();
++            WindowManager.LayoutParams attrs=window.getAttributes();
++            attrs.setKeyboardCaptureEnabled(wanted);
++            window.setAttributes(attrs);
++            keyboardCaptureRequested=wanted;
++            return true;
++        }catch(RuntimeException ignored){
++            keyboardCaptureRequested=false;
++            return false;
++        }
+     }
+-    private void toggleLegacyAltTab() {
+-        if (legacyAltTabArmed) {
+-            stopLegacyAltTab();
++    private void deactivateKeyboardRedirect() {
++        boolean wasActive=keyboardCaptureRequested||shortcutFilterRequested;
++        RemoteShortcutCaptureService.update(this,false);
++        shortcutFilterRequested=false;
++        requestNativeKeyboardCapture(false);
++        if(wasActive)releaseKeys();
++        if(controls!=null)controls.setKeyboardRedirectIndicator(false);
++    }
++    private void stopKeyboardRedirect() {
++        boolean armed=keyboardRedirectArmed;
++        keyboardRedirectArmed=false;
++        deactivateKeyboardRedirect();
++        if(armed)releaseKeys();
++    }
++    private void toggleKeyboardRedirect() {
++        if(keyboardRedirectArmed){stopKeyboardRedirect();return;}
++        boolean zh=L10n.isChinese();
++        if(mappingEnabled()){
++            toast(zh?"键盘接管暂不与自定义实体按键映射同时使用。关闭接管后原映射仍可使用。":
++                    "Capture does not override custom physical key mapping. Turn it off to use your mapping.");
+             return;
+         }
+-        if (!BuildConfig.DEBUG || systemKeyboardCaptureAvailable() || !acceptsRemoteKeys() || isInMultiWindowMode()
+-                || !"windows".equals(hostPlatform)) return;
+-        if (mappingEnabled()) {
+-            toast(L10n.isChinese() ? "实验接管暂不与自定义按键映射同时使用。" :
+-                    "Experimental capture does not override your custom keyboard mappings.");
++        android.view.accessibility.AccessibilityManager accessibility=getSystemService(android.view.accessibility.AccessibilityManager.class);
++        if(accessibility==null || accessibility.isTouchExplorationEnabled()){
++            toast(zh?"当前触摸探索服务优先；请使用原虚拟快捷键栏。":
++                    "Touch exploration takes priority; use the existing shortcut panel.");
+             return;
+         }
+-        if (!RemoteShortcutCaptureService.connected()) {
+-            boolean zh = L10n.isChinese();
+-            new AlertDialog.Builder(this)
+-                .setTitle(zh ? "手动开启系统无障碍服务" : "Enable optional accessibility service")
+-                .setMessage(zh
+-                    ? "为兼容旧系统，可在系统设置中手动开启 NetherDesk Alt+Tab 接管。系统会允许该服务过滤按键，本应用仅在您主动开启的前台 Windows 会话中尝试接管 Alt+Tab / Alt+Shift+Tab，不读取屏幕、不记录或上传按键。其他系统键不拦截，离开会话自动解除。返回后需再次点接管。若系统仍抢键，使用 Alt+Caps Lock 替代。"
+-                    : "Enable NetherDesk Alt+Tab in the system accessibility settings yourself. The service only requests filtering in an explicitly armed foreground Windows session, handles Alt+Tab / Alt+Shift+Tab, reads no screen content and records or uploads no keys. Other keys pass through. Leaving the session disarms it. Tap capture again after returning. If system policy reserves Alt+Tab, use Alt+Caps Lock.")
+-                .setNegativeButton(L10n.tr("取消"), null)
+-                .setPositiveButton(zh ? "打开系统设置" : "Open system settings", (d,w) -> {
+-                    try { startActivity(new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+-                    catch (RuntimeException denied) { toast(zh ? "请手动在系统无障碍设置中开启，或使用 Alt+Caps Lock。" : "Use system accessibility settings or Alt+Caps Lock."); }
+-                }).show();
++        if(!captureContextAvailable() || controls.menuOpen()){
++            toast(zh?"请回到已连接的 Windows 普通桌面，关闭本地输入面板后再开启。":
++                    "Return to the connected Windows desktop and close local text input before arming.");
+             return;
+         }
+-        // Only this explicit action arms the current session. A future launch
+-        // or activity/background transition never arms the service by itself.
+-        legacyAltTabArmed = true;
++        if(!systemKeyboardCaptureAvailable()){
++            if(!RemoteShortcutCaptureService.connected()){
++                new AlertDialog.Builder(this)
++                    .setTitle(zh?"手动开启系统无障碍服务":"Enable optional accessibility service")
++                    .setMessage(zh?"旧系统需在系统设置手动授权 NetherDesk 键盘接管。仅主动开启的前台 Windows 会话中尝试把实体键盘标准 Ctrl/Alt/Win 组合、Win 单键及功能/导航键转给远端。普通文字仍走原输入路径，不记录按键、不读取屏幕、没有额外传输。系统保留键/厂商限制不能保证接管。Ctrl+Alt+Esc 或点击顶部提示即可退出，离开或锁屏自动解除。返回后需再次开启。":
++                        "Manually grant NetherDesk keyboard redirection in system accessibility settings. Only an explicitly armed foreground Windows session requests filtering of standard physical Ctrl/Alt/Win shortcuts, Win key, and function/navigation keys. Ordinary text uses the normal input route. No key log, screen reading or additional transfer. System reserved keys may remain local. Ctrl+Alt+Esc or the top indicator exits; leaving/locking disarms. Arm again on return.")
++                    .setNegativeButton(L10n.tr("取消"),null)
++                    .setPositiveButton(zh?"打开系统设置":"Open system settings",(d,w)->{
++                        try{startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));}
++                        catch(RuntimeException denied){toast(zh?"请手动授权或使用原虚拟快捷键栏。":"Use system Settings or the original shortcut panel.");}
++                    }).show();
++                return;
++            }
++        }
++        // Do not carry partially held keys into a new ownership mode.
++        releaseKeys();
++        keyboardRedirectArmed=true;
+         syncKeyboardCapture();
+     }
+     private void syncKeyboardCapture() {
+-        boolean legacyWanted = legacyAltTabEligible();
+-        boolean legacyRequested = RemoteShortcutCaptureService.update(this, legacyWanted);
+-        if (controls != null) controls.setLegacyAltTabIndicator(legacyRequested);
+-        if (legacyWanted && !legacyRequested) legacyAltTabArmed = false;
+-        if (!systemKeyboardCaptureAvailable()) return;
+-        View focus = getCurrentFocus();
+-        boolean capture = acceptsRemoteKeys() && "windows".equals(hostPlatform) &&
+-                controls != null && !controls.menuOpen() &&
+-                (!(focus instanceof EditText) || focus instanceof RemoteKeyboardInput);
+-        if (keyboardCaptureRequested == capture) return;
+-        keyboardCaptureRequested = capture;
+-        if (!capture) releaseKeys();
+-        Window window = getWindow();
+-        WindowManager.LayoutParams attrs = window.getAttributes();
+-        attrs.setKeyboardCaptureEnabled(capture);
+-        window.setAttributes(attrs);
++        if(!keyboardRedirectArmed){deactivateKeyboardRedirect();return;}
++        if(!captureContextAvailable()){stopKeyboardRedirect();return;}
++        // Menus temporarily suspend the filter and release all claim edges.
++        // Other focus/context losses disarm instead of automatically resuming.
++        if(controls.menuOpen()){deactivateKeyboardRedirect();return;}
++        boolean requested;
++        if(systemKeyboardCaptureAvailable()){
++            RemoteShortcutCaptureService.update(this,false);
++            shortcutFilterRequested=false;
++            requested=requestNativeKeyboardCapture(true);
++        }else{
++            requestNativeKeyboardCapture(false);
++            shortcutFilterRequested=legacyKeyboardEligible()&&RemoteShortcutCaptureService.update(this,true);
++            requested=shortcutFilterRequested;
++        }
++        if(!requested){stopKeyboardRedirect();return;}
++        controls.setKeyboardRedirectIndicator(true);
+     }
+ 
+     private boolean useLayoutText() {
+@@ -2342,6 +2421,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private boolean forwardRemoteKey(KeyEvent event, boolean preIme) {
+         int keyCode = event.getKeyCode(), deviceId = event.getDeviceId();
+         if (preIme && keyCode == KeyEvent.KEYCODE_BACK) return false;
++        if (event.getAction()==KeyEvent.ACTION_DOWN && acceptsRemoteKeys() && localKeyboardExit(event)) {
++            stopKeyboardRedirect();
++            physicalKeyboard.consumeLocally(event);
++            return true;
++        }
+         if (event.getAction() == KeyEvent.ACTION_UP) {
+             // Release the original route even if the modifier state or focused view changed.
+             if (keyCode == KeyEvent.KEYCODE_BACK && !RemotePhysicalKeyboard.isEscBack(event) &&
+@@ -2352,10 +2436,20 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+                 (controls != null && controls.menuOpen())) {
+             return false;
+         }
+-        InputDevice device = event.getDevice();
+-        boolean hardware = device != null && !device.isVirtual() && (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0
+-                && event.isFromSource(InputDevice.SOURCE_KEYBOARD);
++        boolean hardware=hardwareKeyboard(event);
+         if (preIme && !hardware) return false;
++        if (keyboardRedirectArmed && hardware) {
++            int rawVk=KeyMap.windowsCode(keyCode), mask=shortcutMask(event);
++            if (RemoteShortcutPolicy.secureAttention(rawVk,mask) || RemoteShortcutPolicy.localIme(rawVk,mask))
++                return false;
++            // Android's native capture escape is long Escape; don't fight it
++            // if the repeat reaches this Activity on an older device either.
++            if (keyCode==KeyEvent.KEYCODE_ESCAPE && mask==0 && event.getRepeatCount()>0
++                    && event.getEventTime()-event.getDownTime()>=android.view.ViewConfiguration.getLongPressTimeout()) {
++                stopKeyboardRedirect();
++                return false;
++            }
++        }
+         if (hardware && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                 && event.hasModifiers(KeyEvent.META_CTRL_ON | KeyEvent.META_ALT_ON)
+                 && event.getRepeatCount() == 0 && controls != null && controls.toggleMouseCapture()) {
+@@ -2404,7 +2498,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+                 == Configuration.UI_MODE_TYPE_TELEVISION;
+     }
+     private void back() {
+-        if (legacyAltTabArmed) { stopLegacyAltTab(); return; }
++        if (keyboardRedirectArmed) { stopKeyboardRedirect(); return; }
+         if (session != null && ready) {
+             if (controls != null && !controls.dismissPanelOnBack() && isAndroidTv() &&
+                     !pictureInPictureUi && !isInPictureInPictureMode()) {
+@@ -2419,7 +2513,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     }
+     @Override public void onWindowFocusChanged(boolean focus) {
+         super.onWindowFocusChanged(focus);
+-        if (!focus) stopLegacyAltTab();
++        if (!focus) stopKeyboardRedirect();
+         updateClipboardFocus();
+         syncKeyboardCapture();
+         if (focus) {
+@@ -2431,7 +2525,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     }
+     @Override public void onMultiWindowModeChanged(boolean multiWindow, Configuration config) {
+         super.onMultiWindowModeChanged(multiWindow, config);
+-        if (multiWindow) stopLegacyAltTab();
++        if (multiWindow) stopKeyboardRedirect();
+         syncKeyboardCapture();
+         applySystemBars();
+         updateWindowOrientation();
+@@ -2538,7 +2632,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         if(!entered){setPictureInPictureUi(false);prepareBackgroundSession(false);}
+     }
+     private void setPictureInPictureUi(boolean value){
+-        if (value) stopLegacyAltTab();
++        if (value) stopKeyboardRedirect();
+         pictureInPictureUi=value;
+         scheduleDisplayFollow();
+         updateClipboardFocus();
+@@ -2571,7 +2665,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     }
+     @Override protected void onResume(){super.onResume();resumed=true;verifySignaling();privacyChanged();if(!isInPictureInPictureMode())enteredPictureInPicture=false;setPictureInPictureUi(isInPictureInPictureMode());updatePictureInPicture();if(ready&&!canUsePictureInPicture())prepareBackgroundSession(true);if(backgroundSession!=null)requestBackgroundNotifications();}
+     // onStart marks a new visit; focus/resume callbacks must not reopen a refused notice.
+-    @Override protected void onPause(){resumed=false;stopLegacyAltTab();if(session!=null)session.cancelTextFocus();updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
++    @Override protected void onPause(){resumed=false;stopKeyboardRedirect();if(session!=null)session.cancelTextFocus();updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
+     @Override protected void onStart(){super.onStart();foreground=true;restoreBackgroundSession();appUpdates.setEnabled(hasNetworkConsent());if(!skipThemeConsent&&!hasNetworkConsent())consent(this::renderSignaling);skipThemeConsent=false;ensureSignaling();showConnectionMessage();}
+     @Override protected void onStop(){if(wakeDialog!=null)wakeDialog.dismiss();if(session!=null)session.stopMicrophone();dismissPrivacyUnlockDialog();if(controls!=null)controls.closeKeyboard();foreground=false;appUpdateInstaller.stop();appUpdates.setEnabled(false);if(privacyDialog!=null)privacyDialog.dismiss();pageHost.finish();
+         markSignalingBackgrounded();
+@@ -2590,10 +2684,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         }else if(documentSession==null||documentSession!=session||isFinishing()){if(session!=null)end(isFinishing()?"":L10n.tr("远程窗口已关闭，或后台保活未能启动，会话已结束"));stopSignaling();}
+         super.onStop();}
+     @Override protected void onDestroy(){
+-        stopLegacyAltTab();
++        stopKeyboardRedirect();
+         appUpdateInstaller.close();
+         if (clipboardDialog != null) clipboardDialog.dismiss();
+         if (Build.VERSION.SDK_INT>=35) unregisterReceiver(systemAppearance);
++        unregisterReceiver(keyboardScreenOff);
+         releaseKeys();
+         getSystemService(InputManager.class).unregisterInputDeviceListener(inputDevices);
+         getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(signalingNetwork);dismissPrivacyUnlockDialog();mainHandler.removeCallbacks(documentTimeout);documentSession=null;documentToSave=null;appUpdates.setEnabled(false);pageHost.finish();resetRemoteVersionCheck();cancelVideoSettingsTimeout();cancelDisplayResolutionTimeout();previews.removeListener(previewChanged);if(privacyDialog!=null)privacyDialog.dismiss();if(previewDialog!=null)previewDialog.dismiss();announcementInbox.close();if(disconnectDialog!=null)disconnectDialog.dismiss();if(passwordDialog!=null)passwordDialog.dismiss();if(progressDialog!=null)progressDialog.dismiss();
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemotePhysicalKeyboard.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemotePhysicalKeyboard.java
+index 9df01972..c600ad2b 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemotePhysicalKeyboard.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemotePhysicalKeyboard.java
+@@ -26,6 +26,24 @@ final class RemotePhysicalKeyboard {
+     private final Map<Long, Press> presses = new HashMap<>();
+     // Different keys/devices can own the same remote code. Keep first-down order for cleanup.
+     private final Set<Integer> held = new LinkedHashSet<>();
++    private final RemoteShortcutLease captured = new RemoteShortcutLease();
++    private final RemoteShortcutLease.Edges captureEdges = new RemoteShortcutLease.Edges() {
++        public boolean held(int vk) {return held.contains(vk);}
++        public boolean physicalOwner(int vk) {
++            for(Press press:presses.values()) if(press.code==vk) return true;
++            return false;
++        }
++        public void press(int vk) { if(held.add(vk)) sender.key(vk,true); }
++        public void repeat(int vk) { sender.key(vk,true); }
++        public void releaseIfUnowned(int vk) { RemotePhysicalKeyboard.this.releaseIfUnowned(vk); }
++    };
++    int capturedModifierMask(int device){return captured.primaryModifiers(device);}
++    boolean systemShortcut(KeyEvent event,int modifiers,boolean permitted) {
++        return captured.event(identity(event.getDeviceId(),event.getKeyCode()),KeyMap.windowsCode(event.getKeyCode()),
++                modifiers,event.getAction()==KeyEvent.ACTION_DOWN,event.getAction()==KeyEvent.ACTION_UP,
++                event.getRepeatCount(),permitted,captureEdges);
++    }
++
+     private boolean rightCtrlAsWin, altCapsAsAltTab;
+ 
+     RemotePhysicalKeyboard(Sender sender, Consumer<String> commit) {
+@@ -57,6 +75,10 @@ final class RemotePhysicalKeyboard {
+                  boolean mapped, IntPredicate forwardNewPress) {
+         int device = event.getDeviceId(), key = event.getKeyCode();
+         long id = identity(device, key);
++        if(captured.contains(id)) {
++            if(event.getRepeatCount()>0) return captured.event(id,0,0,true,false,event.getRepeatCount(),false,captureEdges);
++            captured.finish(id,captureEdges);
++        }
+         if (!layoutText) accents.remove(device);
+         if (event.getRepeatCount() != 0) {
+             Press existing = presses.get(id);
+@@ -145,8 +167,9 @@ final class RemotePhysicalKeyboard {
+     }
+ 
+     boolean up(int device, int key) {
+-        Press press = presses.remove(identity(device, key));
+-        if (press == null) return false;
++        long id=identity(device,key);
++        Press press = presses.remove(id);
++        if (press == null) return captured.finish(id,captureEdges);
+         if (press.code != 0) releaseIfUnowned(press.code);
+         return true;
+     }
+@@ -154,6 +177,7 @@ final class RemotePhysicalKeyboard {
+     void releaseDevice(int device) {
+         accents.remove(device);
+         presses.keySet().removeIf(id -> (int) (id >> 32) == device);
++        captured.releaseDevice(device);
+         releaseUnowned();
+     }
+ 
+@@ -162,6 +186,7 @@ final class RemotePhysicalKeyboard {
+     void releaseAll() {
+         resetTextContext();
+         presses.clear();
++        captured.clear();
+         releaseUnowned();
+     }
+ 
+@@ -172,6 +197,7 @@ final class RemotePhysicalKeyboard {
+ 
+     private void releaseIfUnowned(int code) {
+         for (Press press : presses.values()) if (press.code == code) return;
++        if (captured.owns(code)) return;
+         if (held.remove(code)) sender.key(code, false);
+     }
+ 
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutCaptureService.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutCaptureService.java
+index 6208af67..e6d02a70 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutCaptureService.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutCaptureService.java
+@@ -11,7 +11,7 @@ import android.view.accessibility.AccessibilityEvent;
+ import java.lang.ref.WeakReference;
+ 
+ /**
+- * Optional experimental system Alt+Tab transport for older Android-compatible
++ * Optional experimental shortcut redirection for older Android-compatible
+  * tablets. The service never retrieves window content, listens for accessibility
+  * events, logs keys, keeps arbitrary input or performs networking.
+  * Android can deliver system keys only if its policy grants this filtering.
+@@ -19,29 +19,22 @@ import java.lang.ref.WeakReference;
+ public final class RemoteShortcutCaptureService extends AccessibilityService {
+     private static RemoteShortcutCaptureService current;
+     private static WeakReference<MainActivity> target = new WeakReference<>(null);
+-    private final AltTabClaim claim = new AltTabClaim();
+     private boolean filterRequested;
+ 
+     static boolean connected() { return current != null; }
+-    static void releaseDevice(MainActivity owner, int id) {
+-        if (current != null && target.get() == owner) current.claim.releaseDevice(id);
+-    }
+     static boolean update(MainActivity owner, boolean wanted) {
+         if (!wanted && target.get() != owner) return false;
+         if (current == null) { target.clear(); return false; }
+         if (!wanted) {
+             target.clear();
+-            current.claim.clear();
+             current.requestFilter(false);
+             return false;
+         }
+         if (target.get() != owner) {
+-            current.claim.clear();
+             target = new WeakReference<>(owner);
+         }
+         if (!current.requestFilter(true)) {
+             target.clear();
+-            current.claim.clear();
+             return false;
+         }
+         return true; // Requested; not a claim that OEM delivered any key.
+@@ -70,7 +63,6 @@ public final class RemoteShortcutCaptureService extends AccessibilityService {
+         // Initial XML deliberately does not request filtering. No session is
+         // armed implicitly by granting the OS permission.
+         filterRequested = false;
+-        claim.clear();
+         AccessibilityServiceInfo info = getServiceInfo();
+         if (info != null && (info.flags & AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS) != 0) {
+             filterRequested = true;
+@@ -81,21 +73,24 @@ public final class RemoteShortcutCaptureService extends AccessibilityService {
+     @Override protected boolean onKeyEvent(KeyEvent event) {
+         if (Looper.myLooper() != Looper.getMainLooper() || !filterRequested) return false;
+         MainActivity owner = target.get();
+-        if (owner == null || !owner.legacyAltTabEligible()) {
+-            target.clear(); claim.clear(); requestFilter(false); return false;
++        if (owner == null || !owner.legacyKeyboardEligible()) {
++            reset(false); return false;
+         }
+-        // Everything except the specified Tab combination passes untouched.
+-        if (event.getKeyCode() != KeyEvent.KEYCODE_TAB) return false;
++        // Ordinary typed characters, local/system safety keys and unsupported
++        // combinations pass through to Android's normal Activity/IME route.
+         InputDevice device = event.getDevice();
+         boolean hardware = device != null && !device.isVirtual()
+                 && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
+                 && (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0;
+-        boolean altOnly = event.isAltPressed() && !event.isCtrlPressed() && !event.isMetaPressed()
+-                && (event.getMetaState() & (KeyEvent.META_SYM_ON | KeyEvent.META_FUNCTION_ON)) == 0;
++        if (!hardware) return false;
+         try {
+-            return claim.tab(true, hardware, event.getDeviceId(), event.getAction() == KeyEvent.ACTION_DOWN,
+-                    event.getAction() == KeyEvent.ACTION_UP, event.getRepeatCount(), altOnly,
+-                    () -> owner.sendLegacyAltTab(event.isShiftPressed()));
++            // Local escape is not filtered. Disarm before normal dispatch;
++            // Activity also reserves this combination even after disarming.
++            if (owner.localKeyboardExit(event)) {
++                owner.exitKeyboardRedirect();
++                return false;
++            }
++            return owner.redirectSystemShortcut(event);
+         } catch (RuntimeException interrupted) {
+             reset(false);
+             return false;
+@@ -112,9 +107,9 @@ public final class RemoteShortcutCaptureService extends AccessibilityService {
+     private void reset(boolean disconnected) {
+         if (current != this) return;
+         MainActivity owner = target.get();
+-        target.clear(); claim.clear();
++        target.clear();
+         requestFilter(false);
+         if (disconnected) current = null;
+-        if (owner != null) owner.legacyAltTabServiceStopped();
++        if (owner != null) owner.keyboardRedirectServiceStopped();
+     }
+ }
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutLease.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutLease.java
+new file mode 100644
+index 00000000..adcd9368
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutLease.java
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package cn.crossdesk.mobile;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.Map;
++
++/** Current-session ownership of intercepted physical shortcut key edges only.
++ * No text, event history, file storage or network access. Shares the ordinary
++ * physical keyboard's held-key set through the supplied edge interface.
++ */
++final class RemoteShortcutLease {
++    interface Edges {
++        boolean held(int vk);
++        boolean physicalOwner(int vk);
++        void press(int vk);
++        void repeat(int vk);
++        void releaseIfUnowned(int vk);
++    }
++    private static final class Claim {
++        final int key;
++        final int[] synthetic;
++        final int mask;
++        Claim(int key,int[] synthetic,int mask){this.key=key;this.synthetic=synthetic;this.mask=mask;}
++    }
++    private final Map<Long,Claim> claims=new HashMap<>();
++    boolean owns(int vk) {
++        for(Claim c:claims.values()){
++            if(c.key==vk)return true;
++            for(int mod:c.synthetic)if(mod==vk)return true;
++        }
++        return false;
++    }
++    boolean primaryOwner(int vk){
++        for(Claim c:claims.values())if(c.key==vk)return true;
++        return false;
++    }
++    int primaryModifiers(int device) {
++        int mask=0;
++        for(Map.Entry<Long,Claim> entry:claims.entrySet())
++            if((int)(entry.getKey()>>32)==device)
++                mask|=RemoteShortcutPolicy.modifierBit(entry.getValue().key);
++        return mask;
++    }
++    void clear(){claims.clear();}
++    void releaseDevice(int id){claims.keySet().removeIf(key -> (int)(key>>32)==id);}
++    boolean contains(long id){return claims.containsKey(id);}
++    boolean finish(long id,Edges edges){
++        Claim c=claims.remove(id);
++        if(c==null)return false;
++        edges.releaseIfUnowned(c.key);
++        for(int i=c.synthetic.length-1;i>=0;i--)edges.releaseIfUnowned(c.synthetic[i]);
++        return true;
++    }
++    boolean event(long id,int vk,int mask,boolean down,boolean up,int repeat,
++                  boolean permitted,Edges edges){
++        if(up)return finish(id,edges);
++        if(!down)return false;
++        Claim previous=claims.get(id);
++        if(repeat>0){
++            if(previous==null)return false;
++            if(permitted && previous.mask==mask && RemoteShortcutPolicy.repeatable(previous.key,previous.mask)
++                    && edges.held(previous.key))
++                edges.repeat(previous.key);
++            return true;
++        }
++        // A fresh down can repair a lost up without leaving remote keys held.
++        if(previous!=null)finish(id,edges);
++        if(!permitted||claims.size()>=64)return false;
++        // Do not manufacture a different chord if another device owns an
++        // incompatible modifier. A primary modifier is allowed to introduce itself.
++        int effective=mask|RemoteShortcutPolicy.modifierBit(vk);
++        int[] ordered=RemoteShortcutPolicy.modifierCodes();
++        for(int mod:ordered){
++            if(edges.held(mod)&&(effective&RemoteShortcutPolicy.modifierBit(mod))==0)return false;
++        }
++        ArrayList<Integer> synthetic=new ArrayList<>();
++        for(int mod:ordered){
++            if(mod!=vk&&(effective&RemoteShortcutPolicy.modifierBit(mod))!=0 &&
++                    !edges.physicalOwner(mod)&&!primaryOwner(mod))synthetic.add(mod);
++        }
++        int[] added=synthetic.stream().mapToInt(Integer::intValue).toArray();
++        // Publish ownership before sending any key-down, so exception cleanup
++        // or device removal can release all raw keys through the same ledger.
++        claims.put(id,new Claim(vk,added,mask));
++        for(int mod:added)edges.press(mod);
++        edges.press(vk);
++        return true;
++    }
++}
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutPolicy.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutPolicy.java
+new file mode 100644
+index 00000000..1cc40c66
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutPolicy.java
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package cn.crossdesk.mobile;
++
++/** Standard Windows key families, not a list of individual shell shortcuts.
++ * The older accessibility path leaves ordinary text/IME events with Activity.
++ */
++final class RemoteShortcutPolicy {
++    static final int SHIFT=1, CTRL=2, ALT=4, WIN=8;
++    static int modifierBit(int vk) {
++        return switch (vk) {case 16->SHIFT; case 17->CTRL; case 18->ALT; case 91->WIN; default->0;};
++    }
++    static int[] modifierCodes() { return new int[]{17,18,16,91}; }
++    static boolean exit(int vk,int mask) { return vk==27 && mask==(CTRL|ALT); }
++    static boolean secureAttention(int vk,int mask) { return vk==46 && (mask&(CTRL|ALT))==(CTRL|ALT); }
++    static boolean localIme(int vk,int mask) { return vk==32 && (mask&(CTRL|ALT|WIN))==CTRL; }
++    static boolean standardKey(int vk) {
++        return (vk>=48&&vk<=57)||(vk>=65&&vk<=90)||(vk>=96&&vk<=111)||(vk>=112&&vk<=123)
++                ||(vk>=33&&vk<=40)||vk==8||vk==9||vk==13||vk==27||vk==32||vk==45||vk==46
++                ||(vk>=0xBA&&vk<=0xC0)||(vk>=0xDB&&vk<=0xDE);
++    }
++    static boolean allowed(int vk,int mask,boolean specialMeta,boolean altGr) {
++        // Ctrl+Alt combinations stay with Android/Activity, preserving AltGr,
++        // SAS, the existing mouse-capture chord, and our local escape.
++        if (specialMeta || altGr || (mask&(CTRL|ALT))==(CTRL|ALT) || localIme(vk,mask)) return false;
++        if (vk==91) return true; // physical left/right Meta mapped to existing Windows VK
++        if (!standardKey(vk)) return false;
++        // Plain printable text, Enter/Backspace and Escape stay on the
++        // normal layout/IME path. Non-printing function/navigation key
++        // families can be captured even without a shortcut modifier.
++        return (mask&(CTRL|ALT|WIN))!=0 || (vk>=112&&vk<=123) ||
++                (vk>=33&&vk<=40) || vk==9 || vk==45 || vk==46;
++    }
++    static boolean contextEligible(boolean debug,boolean activityValid,boolean remoteKeys,boolean consent,
++                                   boolean windows,boolean controls,boolean multiWindow,boolean mapping,
++                                   boolean localEditor,boolean hostDesktop,boolean unlocked,
++                                   boolean interactive,boolean touchExploration) {
++        return debug&&activityValid&&remoteKeys&&consent&&windows&&controls&&!multiWindow&&!mapping
++                &&!localEditor&&hostDesktop&&unlocked&&interactive&&!touchExploration;
++    }
++    static boolean legacyEligible(boolean armed,boolean nativeAvailable,boolean context,boolean menuOpen) {
++        return armed&&!nativeAvailable&&context&&!menuOpen;
++    }
++    static boolean repeatable(int vk,int mask) {
++        // Repeat navigation and ordinary editing. Suppress repeats of shell
++        // toggles (a held Win+D should not rapidly show/hide the desktop).
++        return vk==9 || (vk>=33&&vk<=40) || ((mask&WIN)==0 && (mask&ALT)==0 && vk==8);
++    }
++    private RemoteShortcutPolicy(){}
++}
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcuts.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcuts.java
+index b742ab47..8ba37c70 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcuts.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcuts.java
+@@ -53,6 +53,12 @@ final class RemoteShortcuts {
+             result.add(preset(key==27?"esc":key==9?"tab":"key-"+key,keyName(key,os),os,"keys",key));
+         if(os.equals("windows")){
+             result.add(preset("switch","切换窗口",os,"system",9,18));result.add(preset("desktop","显示桌面",os,"system",68,91));result.add(preset("task","任务管理器",os,"system",27,17,16));
++            result.add(preset("switch-reverse",L10n.isChinese()?"反向切换窗口":"Previous window",os,"system",9,18,16));
++            result.add(preset("task-view",L10n.isChinese()?"任务视图":"Task view",os,"system",9,91));
++            result.add(preset("explorer",L10n.isChinese()?"文件资源管理器":"File Explorer",os,"system",69,91));
++            result.add(preset("win-run",L10n.isChinese()?"运行":"Run",os,"system",82,91));
++            result.add(preset("win-lock",L10n.isChinese()?"锁定远端 Windows":"Lock remote Windows",os,"system",76,91));
++            result.add(preset("win-start",L10n.isChinese()?"开始菜单":"Start menu",os,"system",27,17));
+             result.add(new Item("sas","安全选项",os,"system",46,new int[]{17,18},true,false));
+         }else if(os.equals("macos")){
+             result.add(preset("switch","切换应用",os,"system",9,91));result.add(preset("search","聚焦搜索",os,"system",32,91));result.add(preset("forcequit","强制退出面板",os,"system",27,18,91));
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
+index 912491d7..72e38f8b 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
+@@ -35,9 +35,9 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         default void viewOnlyChanged(boolean viewOnly) { }
+         void sendFile(); void saveFile(File file); void secureAttention();
+         default void releasePhysicalKeys() { }
+-        default boolean showLegacyAltTab() { return false; }
+-        default boolean legacyAltTabArmed() { return false; }
+-        default void toggleLegacyAltTab() { }
++        default boolean showKeyboardRedirect() { return false; }
++        default boolean keyboardRedirectArmed() { return false; }
++        default void toggleKeyboardRedirect() { }
+         default void shortcutContextChanged() { }
+         default boolean preImeKey(KeyEvent event) { return false; }
+         default void toggleMicrophone() { }
+@@ -47,7 +47,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+     private final Actions actions;
+     private final FrameLayout orb, orbFace;
+     private final LinearLayout waiting;
+-    private final TextView legacyAltTabIndicator;
++    private final TextView keyboardRedirectIndicator;
+     private View shield;
+     private LinearLayout menu;
+     static final String AUTO_KEYBOARD = "autoKeyboard";
+@@ -161,17 +161,17 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         noticeLayout.setMargins(ui.dp(12), 0, ui.dp(12), 0);
+         privacyNotice.setVisibility(GONE);
+         addView(privacyNotice, noticeLayout);
+-        legacyAltTabIndicator = ui.text(L10n.isChinese() ? "Alt+Tab 接管试验 · 点此退出" :
+-                "Alt+Tab capture · tap to stop", 12, true);
+-        legacyAltTabIndicator.setTextColor(Color.WHITE);
+-        legacyAltTabIndicator.setBackground(ui.background(0xDD24475A, 9));
+-        legacyAltTabIndicator.setPadding(ui.dp(9),ui.dp(5),ui.dp(9),ui.dp(5));
+-        legacyAltTabIndicator.setClickable(true);
+-        legacyAltTabIndicator.setOnClickListener(v -> actions.toggleLegacyAltTab());
+-        legacyAltTabIndicator.setVisibility(GONE);
++        keyboardRedirectIndicator = ui.text(L10n.isChinese() ? "键盘接管已请求 · 点此退出" :
++                "Keyboard capture requested · tap to stop", 12, true);
++        keyboardRedirectIndicator.setTextColor(Color.WHITE);
++        keyboardRedirectIndicator.setBackground(ui.background(0xDD24475A, 9));
++        keyboardRedirectIndicator.setPadding(ui.dp(9),ui.dp(5),ui.dp(9),ui.dp(5));
++        keyboardRedirectIndicator.setClickable(true);
++        keyboardRedirectIndicator.setOnClickListener(v -> actions.toggleKeyboardRedirect());
++        keyboardRedirectIndicator.setVisibility(GONE);
+         LayoutParams shortcutNotice = new LayoutParams(-2,-2,Gravity.TOP|Gravity.END);
+         shortcutNotice.setMargins(ui.dp(8),ui.dp(8),ui.dp(12),0);
+-        addView(legacyAltTabIndicator,shortcutNotice);
++        addView(keyboardRedirectIndicator,shortcutNotice);
+         orb = new FrameLayout(context);
+         orb.setContentDescription(L10n.tr("展开远程控制菜单"));
+         orb.setFocusable(true);
+@@ -413,10 +413,10 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         return acceptsTouchpadScroll() && !keyboard.isOpen() && !orbHovered && (!gameActive || gameVideo.mouseCaptured());
+     }
+     boolean menuOpen() { return menu != null; }
+-    void setLegacyAltTabIndicator(boolean requested) {
++    void setKeyboardRedirectIndicator(boolean requested) {
+         int visibility = requested ? VISIBLE : GONE;
+-        if (legacyAltTabIndicator.getVisibility() != visibility)
+-            legacyAltTabIndicator.setVisibility(visibility);
++        if (keyboardRedirectIndicator.getVisibility() != visibility)
++            keyboardRedirectIndicator.setVisibility(visibility);
+     }
+     /** Returns true if Back dismissed a panel or released mouse capture. */
+     boolean dismissPanelOnBack() {
+@@ -697,13 +697,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         if (page.equals("quick")) {
+             quickPage(body);
+         } else if(page.equals("controls") || page.equals("modes")){
+-            if (page.equals("controls") && actions.showLegacyAltTab()) {
+-                boolean armed=actions.legacyAltTabArmed();
+-                String shortcutLabel = L10n.isChinese() ? (armed ? "关闭 Alt+Tab 接管" : "Alt+Tab 接管（实验）") :
+-                        (armed ? "Stop Alt+Tab capture" : "Alt+Tab capture (experimental)");
++            if (page.equals("controls") && actions.showKeyboardRedirect()) {
++                boolean armed=actions.keyboardRedirectArmed();
++                String shortcutLabel = L10n.isChinese() ? (armed ? "关闭键盘接管" : "键盘接管（实验）") :
++                        (armed ? "Stop keyboard capture" : "Keyboard capture (experimental)");
+                 body.addView(ui.action(shortcutLabel,ui.blue,() -> {
+                     closeMenu();
+-                    actions.toggleLegacyAltTab();
++                    actions.toggleKeyboardRedirect();
+                 }),ui.size(-1,42));
+                 ui.gap(body,8);
+             }
