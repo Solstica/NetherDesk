@@ -1,0 +1,118 @@
+"""Package only fresh, verified development artifacts plus matching source notices.
+
+The upstream builders perform native/architecture verification. This script
+also checks the files actually shipped, their hashes, and the source bases.
+Never signs with production keys or runs the remote-control applications.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+from shutil import copy2
+import struct
+import subprocess
+import zipfile
+
+OVERLAY = Path(__file__).resolve().parents[1]
+LOCK = json.loads((OVERLAY / "netherdesk/upstream.json").read_text(encoding="utf-8"))
+VERSION = "1.7.14-1"
+
+def rev(path):
+    sha = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+    if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha): raise ValueError("invalid revision")
+    return sha
+
+def provenance(source, platform):
+    mini = source / LOCK["minirtc"]["path"]
+    if rev(source) != LOCK["commit"] or rev(mini) != LOCK["minirtc"]["commit"]:
+        raise ValueError("source base does not match lock file")
+    overlay = rev(OVERLAY)
+    if os.environ.get("GITHUB_SHA") and overlay != os.environ["GITHUB_SHA"]:
+        raise ValueError("overlay checkout not equal to workflow SHA")
+    return {
+        "kind": "NetherDesk development build (not CrossDesk official)",
+        "platform": platform,
+        "overlay_revision": overlay,
+        "corresponding_source": f"https://github.com/Solstica/NetherDesk/tree/{overlay}",
+        "rebuild": "python netherdesk/bootstrap.py source" + (" --wan-experiment" if platform == "windows" else ""),
+        "crossdesk": LOCK["commit"],
+        "minirtc": LOCK["minirtc"]["commit"],
+        "sender_experiment": platform == "windows",
+        "version": VERSION,
+        "signing": "unsigned application; upstream signed driver files unchanged" if platform == "windows" else "ephemeral Gradle debug key",
+        "testing": "build-time file verification only, not Windows/Android hardware or network performance validation",
+        "workflow_run": os.environ.get("GITHUB_RUN_ID"),
+    }
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+def pe_arch(data):
+    if len(data)<64 or data[:2]!=b"MZ": raise ValueError("missing PE DOS header")
+    offset = struct.unpack_from("<I",data,0x3c)[0]
+    if offset+6>len(data) or data[offset:offset+4]!=b"PE\0\0": raise ValueError("missing PE header")
+    return struct.unpack_from("<H",data,offset+4)[0]
+
+def package(source, output, platform):
+    info = provenance(source,platform)
+    output.mkdir(parents=True,exist_ok=False)
+    if platform == "windows":
+        # Upstream pkg.ps1 checks PE architecture, complete native DLL set,
+        # signed driver component hashes and portable-vs-installer identity.
+        original = source/"apps/desktop/scripts/windows"/f"crossdesk-win-x64-portable-{VERSION}.zip"
+        binary = output/f"NetherDesk-win-x64-dev.zip"
+        required={"crossdesk.exe","slint_cpp.dll","wgc_plugin.dll","crossdesk_service.exe",
+                  "crossdesk_session_helper.exe","crossdesk_privacy_cursor_helper.exe","crossdesk_privacy_window.dll",
+                  "vdd/license.txt"}
+        with zipfile.ZipFile(original) as src, zipfile.ZipFile(binary,"w",compression=zipfile.ZIP_DEFLATED) as dst:
+            have={x.filename.replace("\\","/").lower():x.filename for x in src.infolist()}
+            if not required<=have.keys(): raise ValueError(f"incomplete upstream portable ZIP: {required-have.keys()}")
+            for name in required:
+                if name.endswith((".exe",".dll")) and pe_arch(src.read(have[name]))!=0x8664:
+                    raise ValueError(f"not x64: {name}")
+            # Do not extract or execute any inherited binary on the build runner.
+            for item in src.infolist(): dst.writestr(item,src.read(item))
+            dst.writestr("NETHERDESK-SOURCE.json",json_bytes(info))
+            for name in ("LICENSE","PRIVACY.md"): dst.write(source/name,name)
+            dst.write(source/"deps/submodules/minirtc/LICENSE","MiniRTC-LICENSE.txt")
+            dst.write(source/"deps/submodules/minirtc/THIRD_PARTY_NOTICES.md","MiniRTC-THIRD-PARTY-NOTICES.md")
+            dst.write(OVERLAY/"netherdesk/TRY_DEV.md","TRY_DEV.md")
+            dst.write(OVERLAY/"netherdesk/host-check.html","host-check.html")
+    elif platform == "android":
+        original = source/"apps/android/app/build/outputs/apk/debug/app-debug.apk"
+        binary = output/"NetherDesk-android-arm64-dev.apk"
+        with zipfile.ZipFile(original) as apk:
+            actual=json.loads(apk.read("assets/NETHERDESK-SOURCE.json"))
+            if actual != info: raise ValueError("APK missing exact matching downstream provenance")
+            library=apk.read("lib/arm64-v8a/libcrossdesk_android.so")
+            if library[:6]!=b"\x7fELF\x02\x01" or struct.unpack_from("<H",library,18)[0]!=183:
+                raise ValueError("APK does not contain the expected AArch64 library")
+            if "assets/THIRD_PARTY_NOTICES.txt" not in apk.namelist(): raise ValueError("missing notices")
+        copy2(original,binary)  # no post-signing APK mutations
+    else:
+        raise ValueError("invalid target")
+    (output/"NETHERDESK-SOURCE.json").write_bytes(json_bytes(info))
+    copy2(OVERLAY/"netherdesk/TRY_DEV.md", output/"TRY_DEV.md")
+    copy2(OVERLAY/"netherdesk/host-check.html", output/"host-check.html")
+    with binary.open("rb") as stream:
+        digest=hashlib.file_digest(stream,"sha256").hexdigest()
+    (output/"SHA256SUMS.txt").write_text(f"{digest}  {binary.name}\n",encoding="ascii")
+    print(f"Verified output: {binary.name} ({binary.stat().st_size} bytes) SHA256 {digest}")
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("target",choices=["windows","android","android-source"])
+    p.add_argument("--source",required=True,type=Path)
+    p.add_argument("--output",type=Path)
+    a=p.parse_args()
+    if a.target=="android-source":
+        out=a.source/"apps/android/app/src/main/assets"
+        out.mkdir(parents=True,exist_ok=True)
+        (out/"NETHERDESK-SOURCE.json").write_bytes(json_bytes(provenance(a.source,"android")))
+    elif not a.output:
+        p.error("--output is required for binary packaging")
+    else:
+        package(a.source,a.output,a.target)
+if __name__=="__main__":
+    main()
