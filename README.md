@@ -8,6 +8,10 @@
 
 已接入 [MiniRTC 发送队列实验](netherdesk/TRANSPORT.md)：在高帧率连续运动、非 LAN 且已拥塞时，更早停止接收新画面，避免为已经积压的画面继续排队。默认关闭；同程序 A/B，单独保护关键帧及启动恢复。可复现的 60 fps 拥塞中继**合成回放**中，获准帧的预计排队 P95 从 78.1 降至 48.3 ms，代价是 720 帧中少接纳 1 帧。**不是实际网络或点击到画面的延迟提升。** [实验源码、开关与限制](netherdesk/TRANSPORT.md)
 
+## 开发测试包
+
+开发版由 [GitHub Actions](https://github.com/Solstica/NetherDesk/actions/workflows/build-dev.yml) 从固定源码构建 Windows x64 便携 ZIP 和 Android arm64 Debug APK。只有工作流成功并实际产出、校验通过的工件才可供试用；不是官方签名发布。可查看 [首次构建](https://github.com/Solstica/NetherDesk/actions/runs/52719823937) 与 [同网、异网 A/B、UU 对照使用指南](netherdesk/TRY_DEV.md)。
+
 ## 从 Git 开始
 
 ```sh
