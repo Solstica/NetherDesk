@@ -1,0 +1,26 @@
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index 3b5f26f..bda9454 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -1,2 +1,3 @@
++#include "netherdesk_wan_admission.h"
+ #include "ice_transport_controller.h"
+ #include "video_frame_rate.h"
+@@ -1020,6 +1021,16 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+       if (backlog.keyframe_ssrc && backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
+           (keyframe_pending || now_ms < startup.recovery_until_ms)) return 0;
++      const int64_t threshold_ms = netherdesk::ExpectedQueueBudget(
++          netherdesk::WanQueueEnabled(),
++          {relay_path_state_.load(std::memory_order_acquire),
++           host_direct_path_state_.load(std::memory_order_acquire),
++           admission_fps, gap_ms,
++           is_congested_.load() || cwnd_reduce_ratio_ >= 0.1,
++           keyframe_pending || backlog.keyframe_ssrc != 0 || startup.pending || startup.retry ||
++               now_ms < startup.settle_until_ms || now_ms < startup.recovery_until_ms ||
++               !media_config_.UseDesktopRealtimeRateControl()},
++          kDesktopFrameAdmissionQueueMs);
+       const bool expected_queue_full =
+-          backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
++          backlog.remaining >= TimeDelta::Millis(threshold_ms);
+       const bool oldest_packet_expired =
+           backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);

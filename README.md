@@ -1,6 +1,12 @@
 # NetherDesk
 
-为「Android 手机 / 平板＋实体键鼠 → 自己的 Windows 电脑」做的开源远控工程。第一阶段优先保证输入正确、文字可读、连接路径可辨认，再谈比 Moonlight + Sunshine 更快。**目前为开发源码，没有 NetherDesk 安装包，没有异网延迟或画质胜出的实测结论。**
+为「Android 手机 / 平板＋实体键鼠 → 自己的 Windows 电脑」做的开源远控工程。主攻低延迟串流和网络传输。鼠标、键盘、DPI 沿用 CrossDesk 并做回归，不重写已有功能。**目前为开发源码，没有 NetherDesk 安装包，没有异网延迟或画质胜出的实测结论。**
+
+## 当前主线：网络与跟手性
+
+**先不用买服务器。** 同网直连不需要；异网信令不等于媒体中继。仅当 P2P 不通或实测线路较差，才比较靠近两端运营商的中继，另算带宽和流量成本。
+
+已接入 [MiniRTC 发送队列实验](netherdesk/TRANSPORT.md)：在高帧率连续运动、非 LAN 且已拥塞时，更早停止接收新画面，避免为已经积压的画面继续排队。默认关闭；同程序 A/B，单独保护关键帧及启动恢复。可复现的 60 fps 拥塞中继**合成回放**中，获准帧的预计排队 P95 从 78.1 降至 48.3 ms，代价是 720 帧中少接纳 1 帧。**不是实际网络或点击到画面的延迟提升。** [实验源码、开关与限制](netherdesk/TRANSPORT.md)
 
 ## 从 Git 开始
 
@@ -41,4 +47,4 @@ python netherdesk/bootstrap.py ../NetherDesk-source
 
 先完成 Windows/Android 原生构建和配对真机 P0；再取得至少一组同网和异网原方案/本方案配对记录，区分 P2P 与 TURN；根据慢在捕获/编码、网络还是解码/显示选改动。只有独立实测支持后才发布数值或打包。仓库第一阶段不提供无人值守部署、端口映射或自动发布。
 
-NetherDesk 改动适用 [GPL-3.0-only](LICENSE)。上游 [CrossDesk](https://github.com/kunkundi/crossdesk)（DI JUNKUN 及其他贡献者），固定于 [v1.7.14-1-20261228](https://github.com/kunkundi/crossdesk/tree/dce3da1202d1b7a7cd68019a5dc8374b789489c8)；MiniRTC 使用其独立许可证及第三方声明，见[来源锁](netherdesk/upstream.json)和生成目录的 `deps/submodules/minirtc/LICENSE`、`THIRD_PARTY_NOTICES.md`。保留上游作者、隐私说明和第三方许可；本项目不是 CrossDesk 官方发行版。
+NetherDesk 改动适用 [GPL-3.0-only](LICENSE)；可独立复用的 `wan_admission.h` 也可按 LGPL-3.0-only 使用。上游 [CrossDesk](https://github.com/kunkundi/crossdesk)（DI JUNKUN 及其他贡献者），固定于 [v1.7.14-1-20261228](https://github.com/kunkundi/crossdesk/tree/dce3da1202d1b7a7cd68019a5dc8374b789489c8)；MiniRTC 使用其独立许可证及第三方声明，见[来源锁](netherdesk/upstream.json)和生成目录的 `deps/submodules/minirtc/LICENSE`、`THIRD_PARTY_NOTICES.md`。保留上游作者、隐私说明和第三方许可；本项目不是 CrossDesk 官方发行版。

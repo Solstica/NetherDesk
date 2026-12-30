@@ -13,7 +13,7 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None):
+def build(dest, cache=None, wan_experiment=False):
     # Never update or remove an existing checkout. A failed run is inspectable.
     dest = dest.resolve()
     if dest == HERE or HERE in dest.parents or dest == HERE.parent:
@@ -49,6 +49,13 @@ def build(dest, cache=None):
     git(dest, "submodule", "update", "--init", "--recursive", "--depth", "1", "--", path)
     if git(dest/path, "rev-parse", "HEAD", capture=True).strip() != mini["commit"]:
         raise ValueError("wrong MiniRTC checkout")
+    if wan_experiment:
+        # Keep the submodule gitlink fixed and its downstream diff visible.
+        git(dest/path,"apply","--check",HERE/"wan-queue.patch")
+        git(dest/path,"apply","--index",HERE/"wan-queue.patch")
+        header="src/transport/netherdesk_wan_admission.h"
+        shutil.copy2(HERE/"wan_admission.h",dest/path/header)
+        git(dest/path,"add","--",header)
     # Keep references but do not activate upstream CI, signing, sponsorship or release jobs.
     (dest/"upstream").mkdir()
     git(dest, "mv", ".github/workflows", "upstream/workflows")
@@ -73,8 +80,10 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dest",type=Path,help="NEW directory; parent must exist")
     parser.add_argument("--upstream-cache",type=Path,help="optional trusted full clone containing the locked tag")
+    parser.add_argument("--wan-experiment", action="store_true",
+                        help="also apply the opt-in MiniRTC sender A/B patch")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0
