@@ -9,6 +9,7 @@
 - [拥塞控制](https://github.com/kunkundi/minirtc/blob/6b7ea04c2f2de679970b514b7fea739253d271d6/src/qos/congestion_control.cpp)按路径切换重置估计，处理收到的传输反馈、延迟/吞吐与探测。默认直连/中继起始估计分别是 2.5/1.5 Mbps（不是带宽上限）。
 - [发送控制器](https://github.com/kunkundi/minirtc/blob/6b7ea04c2f2de679970b514b7fea739253d271d6/src/transport/ice_transport_controller.cpp)将编码、码率/帧率自适应和分包匀速发送联系起来。屏幕流原本在预计发送队列达 80 ms **或** 最老包达 100 ms 时，停止接收新的画面；不是无限堆积。LAN 与其余路径的默认发送突发间隔为 2/5 ms。接收侧还处理组帧、恢复和解码积压；保护缓冲不能随意删掉。
 - Android [呈现线程](https://github.com/kunkundi/crossdesk/blob/dce3da1202d1b7a7cd68019a5dc8374b789489c8/apps/android/native/latest_frame_worker.h)已是只保留最新一个等待呈现的解码帧；它不等于“解码器/屏幕没有等待”。先比同网时的编码、解码、刷新，再研究异网增加的等待。
+- [网易全球远控延迟说明](https://uuyc.163.com/help/global-latency.html)将线路、地区运营商、设备和上行带宽列为影响因素，并指出重连可能重新选路。[网易游戏串流说明](https://uuyc.163.com/blog/20261222-remote-gaming-software-latency-image-controller-network.html)区分网络往返和按键到画面的全链路，包含主机编码、控制端解码与屏幕刷新。它们说明了为什么值得分别测这几段，而不是证明某台中继一定更快。
 - [网易公开产品说明](https://uuyc.163.com/llms.txt)和[网易开发者 App Store 介绍](https://apps.apple.com/cn/app/id1642306791)描述低延迟和高画质能力，并指出高分辨率/高刷新效果受设备与网络条件制约。它们没有给出这两台测试设备的路线、编解码时延、拥塞窗口或可复现算法。因此用 UU 在同一设备/网络做黑盒对照，不把“固定专线”“某种协议”或“买服务器即可同样流畅”当成事实。
 
 ## 实验一：发送端不为旧画面积压新帧
