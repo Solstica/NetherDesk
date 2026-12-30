@@ -13,7 +13,7 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False):
     # Never update or remove an existing checkout. A failed run is inspectable.
     dest = dest.resolve()
     if dest == HERE or HERE in dest.parents or dest == HERE.parent:
@@ -56,9 +56,12 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False):
         header="src/transport/netherdesk_wan_admission.h"
         shutil.copy2(HERE/"wan_admission.h",dest/path/header)
         git(dest/path,"add","--",header)
-    if lan_diagnostics:
+    if lan_diagnostics or keyboard_shortcuts:
         git(dest,"apply","--check",HERE/"lan-diagnostics.patch")
         git(dest,"apply","--index",HERE/"lan-diagnostics.patch")
+    if keyboard_shortcuts:
+        git(dest,"apply","--check",HERE/"keyboard-shortcuts.patch")
+        git(dest,"apply","--index",HERE/"keyboard-shortcuts.patch")
     # Keep references but do not activate upstream CI, signing, sponsorship or release jobs.
     (dest/"upstream").mkdir()
     git(dest, "mv", ".github/workflows", "upstream/workflows")
@@ -87,8 +90,9 @@ def main():
                         help="also apply the opt-in MiniRTC sender A/B patch")
     parser.add_argument("--lan-diagnostics", action="store_true",
                         help="apply Android LAN diagnostic fixes and side-by-side debug package")
+    parser.add_argument("--keyboard-shortcuts", action="store_true", help="apply Android debug-only scoped Alt+Tab capture on top of LAN diagnostics")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0

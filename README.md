@@ -8,6 +8,8 @@
 
 [Android IP 直连错误诊断和剪贴板修复](netherdesk/HOTSPOT.md) 使用独立 Side-by-side APK，保留上次 APK 与官方应用，仍需添加该次应用的配对信息。[Android 构建](https://github.com/Solstica/NetherDesk/actions/runs/52730728184)。
 
+[Android 实体键盘 Alt+Tab 接管试验](netherdesk/KEYBOARD.md)：独立调试 APK，仅在用户授权并主动开启的前台 Windows 会话中尝试接管 Alt+Tab（含反向切换），保留旧版 Alt+Caps Lock 后备。华为 MatePad 真机快捷键行为待验。
+
 ## 当前主线：网络与跟手性
 
 **先不用买服务器。** 同网直连不需要；异网信令不等于媒体中继。仅当 P2P 不通或实测线路较差，才比较靠近两端运营商的中继，另算带宽和流量成本。
