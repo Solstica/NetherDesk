@@ -1,0 +1,40 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>NetherDesk · 被控电脑验收台</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<style>
+*{box-sizing:border-box}body{font:16px/1.6 system-ui,sans-serif;color:#17263a;background:#f4f7fa;margin:auto;max-width:800px;padding:20px}section{background:white;padding:15px;margin:14px 0;border:1px solid #ced8e2;border-radius:8px}h2{font-size:1.12rem}input,button,select{font:inherit}#pad{height:155px;display:grid;place-items:center;touch-action:none;user-select:none;background:#ddf1ea;border:2px solid #07604c;border-radius:6px}#pad.flash{color:#fff;background:#143348}pre{white-space:pre-wrap}input{width:100%}
+</style>
+<h1>宿主机键鼠 / DPI 验收台</h1>在被控 Windows 上用浏览器打开此文件，页面缩放固定 100%。它只观察远端浏览器收到了什么，不能证明输入来自实体外设，也不会测出真实网络时延。
+<section><h2>01 · 鼠标</h2><div id="pad" tabindex="0">分别单击左/中/右键，再拖动和滚动</div>
+<p>每次按下改变底色。要测点击到画面时延，可用同一高速相机拍摄手指与控制端上的变色；不要把网页时间戳当作端到端时延。</p></section>
+<section><h2>02 · 键盘 / 输入法</h2><label>切到 Windows 中文输入法，输入不敏感的测试文字并选词：<input id="typing" autocomplete="off" spellcheck="false"></label>
+<p>试 Shift+方向键并松开。输入栏失焦即清空；不会导出文字、按键序列或地址。保留组合键另在记事本里验证。</p></section>
+<section><h2>03 · 显示</h2><button id="before">记录调整前</button> <button id="after">记录调整后</button> <span id="dpi"></span>
+<p>从手机会话中的画面设置调 DPI。用 Windows 显示设置核对系统缩放、分辨率及断开后恢复；远端浏览器 DPR 只能作旁证。</p></section>
+<section><h2>观察记录</h2><pre id="counts" aria-live="polite"></pre>
+<label>以会话网络面板为准：<select id="route"><option value="unknown">未确认</option><option value="lan-ip">同网直连</option><option value="wan-p2p">异网 P2P</option><option value="wan-turn">异网中继</option><option value="vpn">VPN 内直连，底层未知</option></select></label>
+<p><button id="save">导出匿名 JSON</button> <button id="reset">清空</button></p></section>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),pad=$("pad"),typing=$("typing"),held=new Set();
+const fresh=()=>({press:[0,0,0],release:[0,0,0],drag:false,wheelX:0,wheelY:0,keysDown:0,keysUp:0,compositionStart:0,compositionEnd:0,inputs:0,focusResets:0,before:null,after:null});
+let s=fresh(),flash=false,mask=0;
+const dims=()=>({dpr:devicePixelRatio,cssWidth:screen.width,cssHeight:screen.height});
+function render(){$("counts").textContent="鼠标按下 左/中/右："+s.press.join("/")+"　松开："+s.release.join("/")+"　拖动："+(s.drag?"看到了":"未见")+"\n滚轮事件 横/纵："+s.wheelX+"/"+s.wheelY+"　按钮掩码："+mask+"　按住修饰键："+held.size+"\n键盘按下/松开："+s.keysDown+"/"+s.keysUp+"　输入法开始/结束："+s.compositionStart+"/"+s.compositionEnd+"　输入事件："+s.inputs;$("dpi").textContent="当前 DPR "+devicePixelRatio+"，前 "+(s.before?.dpr??"—")+"，后 "+(s.after?.dpr??"—");}
+pad.addEventListener("mousedown",e=>{if(e.button<3)s.press[e.button]++;pad.focus();mask=e.buttons;flash=!flash;pad.classList.toggle("flash",flash);render();});
+window.addEventListener("mouseup",e=>{if(mask&&e.button<3)s.release[e.button]++;mask=e.buttons;render();});
+pad.addEventListener("mousemove",e=>{if(e.buttons&&(e.movementX||e.movementY))s.drag=true;render();});
+pad.addEventListener("wheel",e=>{e.preventDefault();if(e.deltaX)s.wheelX++;if(e.deltaY)s.wheelY++;render();},{passive:false});
+pad.addEventListener("contextmenu",e=>e.preventDefault());
+for(const target of [pad,typing]){
+ target.addEventListener("keydown",e=>{if(!e.repeat)s.keysDown++;if(/^(Control|Shift|Alt|Meta)(Left|Right)$/.test(e.code))held.add(e.code);render();});
+ target.addEventListener("keyup",e=>{s.keysUp++;held.delete(e.code);render();});
+ target.addEventListener("blur",()=>{if(held.size||mask)s.focusResets++;held.clear();mask=0;render();});
+}
+typing.addEventListener("blur",()=>typing.value="");
+for(const [event,name] of [["compositionstart","compositionStart"],["compositionend","compositionEnd"],["input","inputs"]])typing.addEventListener(event,()=>{s[name]++;render();});
+for(const k of ["before","after"])$(k).onclick=()=>{s[k]=dims();render();};
+$("reset").onclick=()=>{s=fresh();mask=0;held.clear();flash=false;pad.classList.remove("flash");typing.value="";$("route").value="unknown";render();};
+$("save").onclick=()=>{const report={schema:"netherdesk.host-check.v1",route:$("route").value,observations:s};const a=document.createElement("a");const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:"application/json"}));a.href=url;a.download="netherdesk-host-check.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+window.addEventListener("resize",render);render();
+</script></html>

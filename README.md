@@ -1,0 +1,44 @@
+# NetherDesk
+
+为「Android 手机 / 平板＋实体键鼠 → 自己的 Windows 电脑」做的开源远控工程。第一阶段优先保证输入正确、文字可读、连接路径可辨认，再谈比 Moonlight + Sunshine 更快。**目前为开发源码，没有 NetherDesk 安装包，没有异网延迟或画质胜出的实测结论。**
+
+## 从 Git 开始
+
+```sh
+git clone https://github.com/Solstica/NetherDesk.git
+cd NetherDesk
+python netherdesk/bootstrap.py ../NetherDesk-source
+```
+
+需要 Git 和 Python 3.9+（Windows 也可用 `py -3`）。第三行下载锁定的 CrossDesk **完整 Git 历史**及对应 MiniRTC，生成新的 `netherdesk-dev` 开发目录；只接受不存在的目标目录，不改已有项目，不启动远控、不开端口、不推送。用 `git -C ../NetherDesk-source diff --cached --stat` 审查暂存改动。父仓的 `main` 存下游源码、测试、补丁，并以真正的 [Git 子模块](vendor/crossdesk) 指向完整上游源树；上游历史不混入父仓提交列表。也可用 `git clone --recurse-submodules` 取得全部依赖，脚本会复用完整的上游检出。更新后在**新的**目录重跑；不要覆盖原有的本地修改。
+
+**无需编译即可试验收工具：** 在被控 Windows 本地双击 [netherdesk/host-check.html](netherdesk/host-check.html)（打开硬盘里的文件，不是 GitHub 预览）。用手机上的远控会话操作页面，可逐项看到左右中键、拖动、双轴滚轮、组合键松开、输入法事件和远端 DPR。页面离线工作，只手动导出计数，不保存按键内容。这是宿主侧观察器，不是远控客户端。
+
+## 这次工程改了什么
+
+* **桌面新配置**：启用仅 IP 直连、仅允许配对设备；默认不自动同步剪贴板、不保存远端预览、不自动下载或安装上游更新。既有配置保留选择。实际修改在 [first-run.patch](netherdesk/first-run.patch)。仅 IP 并非仅监听私网：不要转发远控端口；将 Windows 防火墙入站限定为可信网段/VPN。这个策略不代表移动端停止所有上游请求，旧配置与服务托管配置也不可当成新配置。
+* **基于现有远控实现而非重写协议**：保留 CrossDesk 名称、包 ID、协议、许可证、作者和原签名归属；不使用上游签名为本项目背书。未创建新服务器。原 README 和全部 14 个工作流在生成目录中保存为 `README_CROSSDESK.md`、`upstream/workflows/`，不会自动发布、关 issue、上传版本或签名。
+* **可测的改进目标**：工具分别记录实体/虚拟输入是否完整，网络路由由会话状态确认；[离线统计](netherdesk/bench.py)不将空样本当零，不把中继和直连混算。不能用 ping 或视频延迟代替按键到画面的时延。
+
+## 配对并验收
+
+1. 用后述源码构建；只在自己或获授权的设备上试。若已有 CrossDesk，**不要卸载或覆盖现有配置/Android 数据**；优先独立测试机、Windows 新用户或便携独立目录、Android 测试机/工作资料。相同包名不同签名不能直接覆盖，身份密钥不可混用。
+2. **先同网**：手机设置中复制「本机配对信息」；通过可信通道在 Windows 的「设置 → 常规 → 隐私 → 管理可信设备」添加并核对指纹。用手机连接 Windows 显示的内网 IP:端口，输入 IP 直连密码。只知道密码的未配对设备应被拒绝。无需公网映射。
+3. Android 全屏用实体鼠标移入画面，按 **Ctrl+Alt+Enter** 捕获/释放；无需将触屏位置映射成鼠标。测试左右中键、跨区拖动、滚动和松键，然后切换虚拟鼠标/键盘。先切到 **Windows 自己的输入法**再用物理键盘打拼音；和手机软键盘本地组词分开测。系统保留的快捷键视 Android 版本而异。iPadOS 另测，不能拿 Android 的捕获/按键支持替它背书。
+4. 手机会话「画面设置 → DPI」只在远端屏幕有多个支持档位时显示。调整后检查 Windows 系统缩放、分辨率和断开后恢复；两指放大手机画面不算。
+5. **再异网**：已有可信私网/VPN，可用 IP 模式先测（VPN 底层可能中继）。若已有自己的兼容信令/TURN，先核验证书和两端配置，再显式开启 ID 模式；不强制中继时才可比较直连与自然回退。没有已配置的服务则把这一项标为未测。服务端独立于本仓；不要关闭证书校验，也不要在路由器上直接公开 Windows 的监听端口。详见生成源码的 `docs/SELF_HOSTING.md`。
+6. 打开 [P0 验收清单](netherdesk/ACCEPTANCE.md)，在相同设备、画质、动作、网络下对照原方案。没有通过设备实验的项目保持「未测」，不凭功能在代码中存在判定成功。
+
+## 构建入口
+
+在生成的 `../NetherDesk-source` 中操作；首编需要联网下载构建依赖。完整历史与 MiniRTC 已固定，但 Xmake 依赖仓库并非完全固定，不能保证二进制逐字节重现。
+
+* **Windows x64 便携开发版**：开发者 PowerShell；VS 2022 C++ 桌面开发、Windows SDK、clang-cl、Xmake ≥3.1.1。依次执行 `xmake f -c -p windows -a x64 -m release --CROSSDESK_PORTABLE=true --USE_CUDA=false -y`、`xmake b crossdesk`。从 `build/windows/x64/release/` 使用完整输出目录，不只拷贝 EXE。系统安装/服务/签名不在第一阶段范围。
+* **Android arm64 调试版**：Linux/macOS；JDK ≥17、SDK Platform 36.1、Build Tools 36.0.0、NDK 28.2.13676358、Xmake ≥3.1.1、Python ≥3.9、CMake。进入 `apps/android`，执行 `./gradlew :app:assembleDebug`；产物 `app/build/outputs/apk/debug/app-debug.apk`。使用本机调试签名，不是商店包。
+* [上游固定版 Windows 构建说明](https://github.com/kunkundi/crossdesk/blob/dce3da1202d1b7a7cd68019a5dc8374b789489c8/docs/BUILD.md) · [Android 构建说明](https://github.com/kunkundi/crossdesk/blob/dce3da1202d1b7a7cd68019a5dc8374b789489c8/apps/android/README.md)。请从**本项目生成目录**起步；上游示例中的克隆/发布命令不是本项目的发布流程。
+
+## 下一步与许可证
+
+先完成 Windows/Android 原生构建和配对真机 P0；再取得至少一组同网和异网原方案/本方案配对记录，区分 P2P 与 TURN；根据慢在捕获/编码、网络还是解码/显示选改动。只有独立实测支持后才发布数值或打包。仓库第一阶段不提供无人值守部署、端口映射或自动发布。
+
+NetherDesk 改动适用 [GPL-3.0-only](LICENSE)。上游 [CrossDesk](https://github.com/kunkundi/crossdesk)（DI JUNKUN 及其他贡献者），固定于 [v1.7.14-1-20261228](https://github.com/kunkundi/crossdesk/tree/dce3da1202d1b7a7cd68019a5dc8374b789489c8)；MiniRTC 使用其独立许可证及第三方声明，见[来源锁](netherdesk/upstream.json)和生成目录的 `deps/submodules/minirtc/LICENSE`、`THIRD_PARTY_NOTICES.md`。保留上游作者、隐私说明和第三方许可；本项目不是 CrossDesk 官方发行版。

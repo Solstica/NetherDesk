@@ -1,0 +1,81 @@
+"""Create a NEW full-source working tree from the locked upstream tag and this overlay."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+LOCK = json.loads((HERE / "upstream.json").read_text(encoding="utf-8"))
+
+def git(cwd, *args, capture=False):
+    return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
+                          stdout=subprocess.PIPE if capture else None, text=True).stdout
+
+def build(dest, cache=None):
+    # Never update or remove an existing checkout. A failed run is inspectable.
+    dest = dest.resolve()
+    if dest == HERE or HERE in dest.parents or dest == HERE.parent:
+        raise ValueError("choose a new directory outside the overlay's netherdesk/ folder")
+    dest.mkdir(parents=False, exist_ok=False)
+    git(dest, "init", "-q")
+    git(dest, "remote", "add", "upstream", LOCK["url"])
+    tag = "refs/tags/" + LOCK["tag"]
+    # A complete fetch retains upstream history (no shallow clone).
+    bundled = HERE.parent / "vendor/crossdesk"
+    if cache is None and (bundled / ".git").exists():
+        # A recursive checkout supplies a local source mirror. Shallow clones
+        # may lack the tag/history, so fall back to the authoritative remote.
+        probe = subprocess.run(["git", "-C", str(bundled), "rev-parse", "--verify", tag+"^{commit}"],
+                               capture_output=True, text=True)
+        if (probe.returncode == 0 and probe.stdout.strip() == LOCK["commit"]
+            and git(bundled, "rev-parse", "--is-shallow-repository", capture=True).strip() == "false"):
+            cache = bundled
+    if cache and git(cache, "rev-parse", "--is-shallow-repository", capture=True).strip() != "false":
+        raise ValueError("source cache must be a full clone")
+    git(dest, "fetch", "--no-tags", str(cache.resolve()) if cache else "upstream", tag)
+    if git(dest, "rev-parse", "FETCH_HEAD^{commit}", capture=True).strip() != LOCK["commit"]:
+        raise ValueError("upstream tag no longer resolves to the locked commit")
+    git(dest, "switch", "-c", "netherdesk-dev", LOCK["commit"])
+    mini = LOCK["minirtc"]
+    path = mini["path"]
+    line = git(dest, "ls-tree", "HEAD", "--", path, capture=True).split()
+    if line != ["160000", "commit", mini["commit"], path]:
+        raise ValueError("unexpected MiniRTC gitlink")
+    if git(dest, "config", "-f", ".gitmodules", "--get",
+           "submodule."+path+".url", capture=True).strip() != mini["url"]:
+        raise ValueError("unexpected MiniRTC URL")
+    git(dest, "submodule", "update", "--init", "--recursive", "--depth", "1", "--", path)
+    if git(dest/path, "rev-parse", "HEAD", capture=True).strip() != mini["commit"]:
+        raise ValueError("wrong MiniRTC checkout")
+    # Keep references but do not activate upstream CI, signing, sponsorship or release jobs.
+    (dest/"upstream").mkdir()
+    git(dest, "mv", ".github/workflows", "upstream/workflows")
+    git(dest, "mv", ".github/FUNDING.yml", "upstream/FUNDING.yml")
+    git(dest, "mv", "README.md", "README_CROSSDESK.md")
+    patch = HERE/"first-run.patch"
+    git(dest, "apply", "--check", patch)
+    git(dest, "apply", "--index", patch)
+    shutil.copy2(HERE.parent/"README.md", dest/"README.md")
+    # Copy only tracked overlay files, not local test outputs, secrets or untracked additions.
+    paths = git(HERE.parent, "ls-files", "-z", "--", "netherdesk", capture=True).split("\0")
+    for rel in filter(None,paths):
+        src, out = HERE.parent/rel, dest/rel
+        out.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(src,out)
+    git(dest, "add", "--", "README.md", "netherdesk")
+    print("Full source ready:", dest)
+    print("Branch netherdesk-dev; downstream changes are staged for review, not published.")
+    return dest
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dest",type=Path,help="NEW directory; parent must exist")
+    parser.add_argument("--upstream-cache",type=Path,help="optional trusted full clone containing the locked tag")
+    args=parser.parse_args()
+    try: build(args.dest,args.upstream_cache)
+    except (OSError,ValueError,subprocess.CalledProcessError) as e:
+        print("Not materialized:",e,file=sys.stderr);return 1
+    return 0
+if __name__=="__main__": sys.exit(main())

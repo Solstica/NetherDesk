@@ -1,0 +1,21 @@
+diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
+index 3a34c1c7..1d2d75ba 100644
+--- a/apps/desktop/src/config_center/config_center.cpp
++++ b/apps/desktop/src/config_center/config_center.cpp
+@@ -156,6 +156,16 @@ int ConfigCenter::Load(LoadMode mode) {
+       LOG_ERROR("Cannot read existing configuration; disabling ID connections and clipboard sync and restricting LAN access");
+       return -1;
+     }
++    // NetherDesk: only seed a genuinely missing desktop profile. Existing
++    // CrossDesk installations and managed host snapshots keep their choices.
++    connection_mode_ = CONNECTION_MODE::DIRECT_IP;
++    enable_ip_direct_ = true;
++    ip_direct_only_.store(true);
++    trusted_devices_only_.store(true);
++    clipboard_sync_enabled_.store(false);
++    save_remote_previews_.store(false);
++    auto_download_updates_ = false;
++    auto_install_updates_ = false;
+     if (mode == LoadMode::RepairFile) Save();
+     return -1;
+   }

@@ -1,0 +1,3 @@
+[submodule "vendor/crossdesk"]
+	path = vendor/crossdesk
+	url = https://github.com/kunkundi/crossdesk.git
