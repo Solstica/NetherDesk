@@ -13,7 +13,9 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False):
+    if wan_experiment and wan_office:
+        raise ValueError("choose one independent sender experiment")
     # Never update or remove an existing checkout. A failed run is inspectable.
     dest = dest.resolve()
     if dest == HERE or HERE in dest.parents or dest == HERE.parent:
@@ -55,6 +57,12 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
         git(dest/path,"apply","--index",HERE/"wan-queue.patch")
         header="src/transport/netherdesk_wan_admission.h"
         shutil.copy2(HERE/"wan_admission.h",dest/path/header)
+        git(dest/path,"add","--",header)
+    if wan_office:
+        git(dest/path,"apply","--check",HERE/"wan-office.patch")
+        git(dest/path,"apply","--index",HERE/"wan-office.patch")
+        header="src/transport/netherdesk_office_relay.h"
+        shutil.copy2(HERE/"office_relay.h",dest/path/header)
         git(dest/path,"add","--",header)
     if lan_diagnostics or keyboard_shortcuts or workstation_controls or keyboard_redirection:
         git(dest,"apply","--check",HERE/"lan-diagnostics.patch")
@@ -99,8 +107,9 @@ def main():
     parser.add_argument("--keyboard-shortcuts", action="store_true", help="apply Android debug-only scoped Alt+Tab capture on top of LAN diagnostics")
     parser.add_argument("--workstation-controls", action="store_true", help="apply compact controls, manual clipboard default and three-state presence on top of keyboard experiment")
     parser.add_argument("--keyboard-redirection", action="store_true", help="apply generalized scoped keyboard redirection on top of the workstation controls")
+    parser.add_argument("--wan-office", action="store_true", help="apply the opt-in TURN desktop office ceilings, queue guard, and local timing trace")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0

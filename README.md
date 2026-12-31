@@ -60,3 +60,7 @@ python netherdesk/bootstrap.py ../NetherDesk-source
 先完成 Windows/Android 原生构建和配对真机 P0；再取得至少一组同网和异网原方案/本方案配对记录，区分 P2P 与 TURN；根据慢在捕获/编码、网络还是解码/显示选改动。只有独立实测支持后才发布数值或打包。仓库第一阶段不提供无人值守部署、端口映射或自动发布。
 
 NetherDesk 改动适用 [GPL-3.0-only](LICENSE)；可独立复用的 `wan_admission.h` 也可按 LGPL-3.0-only 使用。上游 [CrossDesk](https://github.com/kunkundi/crossdesk)（DI JUNKUN 及其他贡献者），固定于 [v1.7.14-1-20261228](https://github.com/kunkundi/crossdesk/tree/dce3da1202d1b7a7cd68019a5dc8374b789489c8)；MiniRTC 使用其独立许可证及第三方声明，见[来源锁](netherdesk/upstream.json)和生成目录的 `deps/submodules/minirtc/LICENSE`、`THIRD_PARTY_NOTICES.md`。保留上游作者、隐私说明和第三方许可；本项目不是 CrossDesk 官方发行版。
+
+## WAN 办公发送端实验
+
+见 [WAN_OFFICE.md](netherdesk/WAN_OFFICE.md)；默认原行为，原 Android 键盘接管 APK 可继续使用。

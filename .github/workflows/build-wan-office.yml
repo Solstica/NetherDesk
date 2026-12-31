@@ -1,0 +1,108 @@
+name: NetherDesk WAN office sender test
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/wan-office]
+    paths:
+      - '.github/workflows/build-wan-office.yml'
+      - 'netherdesk/office_relay.h'
+      - 'netherdesk/wan-office.patch'
+      - 'netherdesk/tests/office_relay.cpp'
+permissions:
+  contents: read
+concurrency:
+  group: netherdesk-wan-office-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  XMAKE_MIN: "3.1.1"
+  CUDA_VERSION: "12.6.3"
+  CROSSDESK_VERSION: "1.7.14-1"
+  CROSSDESK_RELEASE_BUILD: "NO"
+jobs:
+  policy:
+    name: Relay office policy unit test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror netherdesk/tests/office_relay.cpp -o office-test
+          ./office-test
+  windows:
+    name: Windows x64 WAN office (experimental)
+    needs: policy
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      XMAKE_GLOBALDIR: D:\xmake_netherdesk
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - name: Materialize full locked desktop source
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          python netherdesk/bootstrap.py source --keyboard-redirection --wan-office
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a # v1.2.5
+        with:
+          xmake-version: ${{ env.XMAKE_MIN }}
+          actions-cache-folder: ${{ runner.temp }}/netherdesk-xmake
+          actions-cache-key: netherdesk-windows-2022-xmake-3.1.1
+      - name: Install AMD AMF headers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a # v1.4.35
+          path: source/build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+      - name: Prepare CUDA SDK (NVENC and NVDEC enabled, like upstream x64)
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake create cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location cuda
+          xmake g --theme=plain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake require -vy '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = xmake require --info '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+          if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
+          $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+          if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers" }
+          "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          Pop-Location
+      - name: Build portable x64 with AMF, WMF and NVCodec
+        shell: pwsh
+        working-directory: source
+        run: |
+          xmake --version
+          $amf = Join-Path (Get-Location) "build\amf-sdk"
+          xmake f -v -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:CROSSDESK_VERSION" --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amf" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:CROSSDESK_VERSION -Arch x64 -Portable
+      - name: Package verified Windows output and corresponding source information
+        shell: pwsh
+        run: python netherdesk/package_dev.py windows --source source --output dist-windows
+      - name: Upload test artifact (no Release, installer or signing)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: NetherDesk-win-x64-wan-office-${{ github.sha }}
+          path: dist-windows/
+          if-no-files-found: error
+          retention-days: 14

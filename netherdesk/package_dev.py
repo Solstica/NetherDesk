@@ -30,15 +30,17 @@ def provenance(source, platform):
     overlay = rev(OVERLAY)
     if os.environ.get("GITHUB_SHA") and overlay != os.environ["GITHUB_SHA"]:
         raise ValueError("overlay checkout not equal to workflow SHA")
+    office = platform == "windows" and (mini/"src/transport/netherdesk_office_relay.h").is_file()
     return {
         "kind": "NetherDesk development build (not CrossDesk official)",
         "platform": platform,
         "overlay_revision": overlay,
         "corresponding_source": f"https://github.com/Solstica/NetherDesk/tree/{overlay}",
-        "rebuild": "python netherdesk/bootstrap.py source" + (" --wan-experiment" if platform == "windows" else ""),
+        "rebuild": "python netherdesk/bootstrap.py source" + (" --keyboard-redirection --wan-office" if office else " --wan-experiment" if platform == "windows" else ""),
         "crossdesk": LOCK["commit"],
         "minirtc": LOCK["minirtc"]["commit"],
         "sender_experiment": platform == "windows",
+        **({"wan_office": "optional relay video budget, raw-frame admission and local trace"} if office else {}),
         "version": VERSION,
         "signing": "unsigned application; upstream signed driver files unchanged" if platform == "windows" else "ephemeral Gradle debug key",
         "testing": "build-time file verification only, not Windows/Android hardware or network performance validation",
@@ -79,6 +81,9 @@ def package(source, output, platform):
             dst.write(source/"deps/submodules/minirtc/THIRD_PARTY_NOTICES.md","MiniRTC-THIRD-PARTY-NOTICES.md")
             dst.write(OVERLAY/"netherdesk/TRY_DEV.md","TRY_DEV.md")
             dst.write(OVERLAY/"netherdesk/host-check.html","host-check.html")
+            if info.get("wan_office"):
+                dst.write(OVERLAY/"netherdesk/Start-WanOffice.ps1","Start-WanOffice.ps1")
+                dst.write(OVERLAY/"netherdesk/WAN_OFFICE.md","WAN_OFFICE.md")
     elif platform == "android":
         original = source/"apps/android/app/build/outputs/apk/debug/app-debug.apk"
         binary = output/"NetherDesk-android-arm64-dev.apk"
