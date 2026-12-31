@@ -1,0 +1,1750 @@
+diff --git a/apps/desktop/src/app/main.cpp b/apps/desktop/src/app/main.cpp
+index a24d29a9..44aa6177 100644
+--- a/apps/desktop/src/app/main.cpp
++++ b/apps/desktop/src/app/main.cpp
+@@ -27,6 +27,7 @@
+ #include "platform/windows/service/autostart_control.h"
+ #include "platform/windows/virtual_display/vdd_display.h"
+ #include "service_host.h"
++#include "netherdesk_service_security.h"
+ #include "service_lifetime.h"
+ #include "shutdown_order.h"
+ #include "unattended_config.h"
+@@ -479,6 +480,8 @@ int main(int argc, char* argv[]) {
+     // Internal service entry point: never elevate an ordinary invocation into
+     // a SYSTEM host, and never open the GUI or the per-user daemon here.
+     if (argc != 4 || !crossdesk::IsLocalSystemProcess() ||
++        !crossdesk::service_security::LocalInstallationProtected() ||
++        !crossdesk::service_security::RestrictedDllSearch() ||
+         !crossdesk::RepairUnattendedDirectory(false) ||
+         (!crossdesk::IsUnattendedEnabled() &&
+          !crossdesk::SharedHostIdentity::GuiPresent()))
+@@ -498,7 +501,7 @@ int main(int argc, char* argv[]) {
+     // Runtime members can log during construction. Select the protected host
+     // log before constructing Render, not after its logger has already opened.
+     const auto log_directory = crossdesk::UnattendedLogPath();
+-    if (log_directory.empty()) {
++    if (!log_directory.is_absolute()) {
+       CloseHandle(stop);
+       return 1;
+     }
+@@ -543,6 +546,14 @@ int main(int argc, char* argv[]) {
+   }
+   if (argc > 1 && IsServiceCliCommand(argv[1])) {
+     EnsureConsoleForCli();
++    const std::string service_command(argv[1]);
++    if ((service_command == "--service-repair" ||
++         service_command == "--unattended-enable" ||
++         service_command == "--service-install") &&
++        !crossdesk::service_security::LocalInstallationProtected()) {
++      std::cerr << "Protected installation directory required.\n";
++      return ERROR_ACCESS_DENIED;
++    }
+     if (std::strcmp(argv[1], "--service-install") == 0) {
+       return crossdesk::RunServiceInstallCommand(GetSiblingServiceExecutablePath().wstring());
+     }
+diff --git a/apps/desktop/src/gui/runtime/automation_runtime.cpp b/apps/desktop/src/gui/runtime/automation_runtime.cpp
+index bf447e3b..7af97beb 100644
+--- a/apps/desktop/src/gui/runtime/automation_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/automation_runtime.cpp
+@@ -91,7 +91,7 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
+         } else {
+ #ifdef _WIN32
+           if (!local_service_available_.load()) { reply(false, "SERVICE_UNAVAILABLE"); return; }
+-          pending_windows_service_sas_.store(true);
++          if (!QueueWindowsServiceSas(remote_id)) { reply(false, "SERVICE_AUTHORIZATION_REQUIRED"); return; }
+           reply(true, {{"accepted", true}, {"state", "queued"}});
+ #else
+           reply(false, "UNSUPPORTED_OPERATION");
+diff --git a/apps/desktop/src/gui/runtime/gui_runtime.cpp b/apps/desktop/src/gui/runtime/gui_runtime.cpp
+index 26fd985f..235d96b9 100644
+--- a/apps/desktop/src/gui/runtime/gui_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/gui_runtime.cpp
+@@ -96,7 +96,10 @@ GuiRuntime::~GuiRuntime() {
+ #if _WIN32
+   windows_rdp_handoff_allowed_->store(false, std::memory_order_relaxed);
+   windows_rdp_handoff_connected_->store(false, std::memory_order_relaxed);
+-  if (windows_service_worker_) windows_service_worker_->Reset();
++  // Join before any controller/session state is destroyed; the worker can
++  // still be rechecking the exact controller that requested a secure action.
++  windows_service_worker_.reset();
++  { std::lock_guard lock(windows_sas_mutex_); pending_windows_service_sas_ = {}; }
+ #endif
+   clipboard_.Shutdown();
+   lan_.reset();
+diff --git a/apps/desktop/src/gui/runtime/gui_runtime.h b/apps/desktop/src/gui/runtime/gui_runtime.h
+index 7763ce10..fd0082f3 100644
+--- a/apps/desktop/src/gui/runtime/gui_runtime.h
++++ b/apps/desktop/src/gui/runtime/gui_runtime.h
+@@ -248,6 +248,9 @@ class GuiRuntime : protected gui_detail::GuiState {
+   void HandleServerControllerDisconnected(const std::string& remote_id,
+                                           const char* reason);
+   void HandleWindowsServiceIntegration();
++#if _WIN32
++  bool QueueWindowsServiceSas(const std::string& remote_id);
++#endif
+   void ProcessAutomationRequests();
+   void HandlePrivacy();
+   void SyncPrivacyScreenSettings();
+diff --git a/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp b/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
+index 3f3e8bb0..31973e3f 100644
+--- a/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
++++ b/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
+@@ -916,8 +916,7 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
+     }
+ #if _WIN32
+     if (remote_action.c.flag == ServiceCommandFlag::send_sas) {
+-      pending_windows_service_sas_.store(true, std::memory_order_relaxed);
+-      return InputOutcome::applied;
++      return QueueWindowsServiceSas(remote_id) ? InputOutcome::applied : InputOutcome::ignored;
+     } else if (remote_action.c.flag == ServiceCommandFlag::lock_workstation) {
+       if (!LockWorkStation()) {
+         LOG_WARN("Remote lock workstation request failed, error={}",
+diff --git a/apps/desktop/src/gui/runtime/runtime_state.h b/apps/desktop/src/gui/runtime/runtime_state.h
+index a0243a36..503bbccc 100644
+--- a/apps/desktop/src/gui/runtime/runtime_state.h
++++ b/apps/desktop/src/gui/runtime/runtime_state.h
+@@ -112,7 +112,9 @@ struct PlatformIntegrationState {
+   mutable std::mutex windows_input_stage_mutex_;
+   std::string windows_input_stage_;
+   std::atomic<bool> windows_consent_ui_{false};
+-  std::atomic<bool> pending_windows_service_sas_{false};
++  // The originating connection epoch must survive asynchronous dispatch.
++  std::mutex windows_sas_mutex_;
++  std::function<bool()> pending_windows_service_sas_;
+   bool local_service_status_received_ = false;
+   std::atomic<bool> local_service_available_{false};
+   std::string local_interactive_stage_;
+diff --git a/apps/desktop/src/platform/windows/gui/application/portable_service_integration.cpp b/apps/desktop/src/platform/windows/gui/application/portable_service_integration.cpp
+index 1e597733..41d92fcf 100644
+--- a/apps/desktop/src/platform/windows/gui/application/portable_service_integration.cpp
++++ b/apps/desktop/src/platform/windows/gui/application/portable_service_integration.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "rd_log.h"
+ #include "service_host.h"
++#include "netherdesk_service_security.h"
+ 
+ namespace crossdesk {
+ namespace {
+@@ -50,6 +51,10 @@ bool InstallServiceWithElevation() {
+     return false;
+   }
+ 
++  if (!service_security::ProtectedInstallation(executable_path)) {
++    LOG_ERROR("Service requires a protected installation; portable remote control remains available");
++    return false;
++  }
+   const std::wstring executable = executable_path.wstring();
+   const std::wstring working_dir = executable_path.parent_path().wstring();
+   constexpr wchar_t parameters[] = L"--service-repair";
+@@ -104,6 +109,10 @@ void GuiApplication::CheckPortableWindowsService() {
+                                  L"crossdesk_service.exe").wstring(),
+       &error);
+   portable_service_installed_ = registration == ServiceRegistrationState::current;
++  if (!service_security::ProtectedInstallation(executable_path)) {
++    LOG_WARN("Optional Windows service not available from a user-writable or unverified installation");
++    return;
++  }
+   portable_service_needs_repair_ =
+       registration == ServiceRegistrationState::repair_required ||
+       registration == ServiceRegistrationState::query_failed;
+diff --git a/apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp b/apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp
+index 42b28e61..e2e09cf9 100644
+--- a/apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp
++++ b/apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp
+@@ -108,6 +108,31 @@ bool ParseWindowsServiceInteractiveStatus(const std::string& response,
+ #endif
+ } // namespace
+ 
++#if _WIN32
++bool GuiRuntime::QueueWindowsServiceSas(const std::string& id) {
++  if (!IsAuthorizedController(id)) return false;
++  uint64_t epoch = 0;
++  {
++    std::shared_lock lock(connection_status_mutex_);
++    const auto it = controller_connection_epochs_.find(id);
++    if (it == controller_connection_epochs_.end()) return false;
++    epoch = it->second;
++  }
++  const auto expires = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++  const auto guard = [this, id, epoch, expires] {
++    if (std::chrono::steady_clock::now() > expires || !IsAuthorizedController(id))
++      return false;
++    std::shared_lock lock(connection_status_mutex_);
++    const auto it = controller_connection_epochs_.find(id);
++    return it != controller_connection_epochs_.end() && it->second == epoch;
++  };
++  if (!guard()) return false;
++  std::lock_guard lock(windows_sas_mutex_);
++  pending_windows_service_sas_ = guard;
++  return true;
++}
++#endif
++
+ void GuiRuntime::HandleWindowsServiceIntegration() {
+ #if _WIN32
+   static bool last_logged_service_available = true;
+@@ -127,7 +152,7 @@ void GuiRuntime::HandleWindowsServiceIntegration() {
+                        });
+   }();
+   if (!has_connected_remote) {
+-    ResetLocalWindowsServiceState(false);
++    ResetLocalWindowsServiceState(true);
+     return;
+   }
+   windows_rdp_handoff_allowed_->store(
+@@ -170,11 +195,17 @@ void GuiRuntime::HandleWindowsServiceIntegration() {
+           return result;
+         });
+   }
+-  if (pending_windows_service_sas_.exchange(false, std::memory_order_relaxed)) {
++  std::function<bool()> sas;
++  {
++    std::lock_guard lock(windows_sas_mutex_);
++    sas = std::move(pending_windows_service_sas_);
++    pending_windows_service_sas_ = {};
++  }
++  if (sas && sas()) {
+     if (privacy_.Engaged()) {
+       privacy_.Fail("Security shortcut requested; privacy screen will turn off");
+     }
+-    windows_service_worker_->RequestSas();
++    windows_service_worker_->RequestSas(std::move(sas));
+   }
+ 
+   const uint32_t now = static_cast<uint32_t>(SDL_GetTicks());
+@@ -324,7 +355,8 @@ void GuiRuntime::ResetLocalWindowsServiceState(bool clear_pending_sas) {
+   if (windows_service_worker_) windows_service_worker_->Reset();
+   last_windows_service_status_tick_ = 0;
+   if (clear_pending_sas) {
+-    pending_windows_service_sas_.store(false, std::memory_order_relaxed);
++    std::lock_guard lock(windows_sas_mutex_);
++    pending_windows_service_sas_ = {};
+   }
+   local_service_status_received_ = false;
+   local_service_available_ = false;
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp b/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp
+index e347aca0..84490ccc 100644
+--- a/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp
++++ b/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp
+@@ -407,7 +407,9 @@ bool QuerySecureDesktopHelperCommand(DWORD session_id,
+                                      const std::string& command,
+                                      std::vector<uint8_t>* response_out,
+                                      std::string* error_out) {
+-  if (response_out == nullptr) {
++  if (response_out == nullptr || !service_security::LocalProcessPrivileged() ||
++      !service_security::LocalInstallationProtected()) {
++    if (error_out) *error_out = "protected_capture_authorization_required";
+     return false;
+   }
+ 
+@@ -423,7 +425,8 @@ bool QuerySecureDesktopHelperCommand(DWORD session_id,
+           ? 1000
+           : kSecureDesktopHelperPipeTimeoutMs;
+   const bool ok = QueryNamedPipeWithDeadline(pipe_name, command, timeout_ms,
+-                                             response_out, &error, &code);
++                                             response_out, &error, &code, nullptr,
++                                             service_security::Server::secure_helper, session_id);
+   if (!ok && error_out != nullptr) {
+     *error_out = error + ":" + std::to_string(code);
+   }
+@@ -2023,6 +2026,8 @@ void ScreenCapturerWin::StopSecureDesktopSharedCapture(DWORD session_id) {
+   }
+ 
+   CloseSecureDesktopSharedFrame();
++  secure_frame_mapping_name_.clear();
++  secure_frame_event_name_.clear();
+   secure_shared_capture_started_ = false;
+   secure_shared_start_pending_ = false;
+   secure_shared_session_id_ = 0xFFFFFFFF;
+@@ -2041,8 +2046,12 @@ bool ScreenCapturerWin::OpenSecureDesktopSharedFrame(DWORD session_id,
+ 
+   CloseSecureDesktopSharedFrame();
+ 
+-  const std::wstring mapping_name =
+-      GetCrossDeskSecureDesktopFrameMappingName(session_id);
++  if (!service_security::ValidPrivateFrameName(secure_frame_mapping_name_, L"Mapping") ||
++      !service_security::ValidPrivateFrameName(secure_frame_event_name_, L"Ready")) {
++    if (error_out) *error_out = "invalid_private_frame_names";
++    return false;
++  }
++  const auto& mapping_name = secure_frame_mapping_name_;
+   HANDLE frame_mapping =
+       OpenFileMappingW(FILE_MAP_READ, FALSE, mapping_name.c_str());
+   if (frame_mapping == nullptr) {
+@@ -2054,7 +2063,7 @@ bool ScreenCapturerWin::OpenSecureDesktopSharedFrame(DWORD session_id,
+   }
+ 
+   auto* frame_view =
+-      static_cast<uint8_t*>(MapViewOfFile(frame_mapping, FILE_MAP_READ, 0, 0, 0));
++      static_cast<uint8_t*>(MapViewOfFile(frame_mapping, FILE_MAP_READ, 0, 0, min_size));
+   if (frame_view == nullptr) {
+     const DWORD error = GetLastError();
+     CloseHandle(frame_mapping);
+@@ -2064,8 +2073,7 @@ bool ScreenCapturerWin::OpenSecureDesktopSharedFrame(DWORD session_id,
+     return false;
+   }
+ 
+-  const std::wstring event_name =
+-      GetCrossDeskSecureDesktopFrameReadyEventName(session_id);
++  const auto& event_name = secure_frame_event_name_;
+   HANDLE frame_ready_event =
+       OpenEventW(SYNCHRONIZE, FALSE, event_name.c_str());
+   if (frame_ready_event == nullptr) {
+@@ -2191,8 +2199,19 @@ bool ScreenCapturerWin::StartSecureDesktopSharedCapture(
+           left, top, width, height, show_cursor, fps, stage, desktop);
+       const bool sent = QuerySecureDesktopHelperCommand(session_id, command, &response, &error);
+       const auto reply = Json::parse(response.begin(), response.end(), nullptr, false);
+-      if (!sent || !reply.is_object() || !reply.value("ok", false))
+-        LOG_WARN("Secure capture keepalive failed; retaining available frames: {}", error);
++      const auto matches = [&](const char* key, const std::wstring& expected) {
++        const auto it = reply.find(key);
++        if (!reply.is_object() || it == reply.end() || !it->is_string()) return false;
++        const auto& value = it->get_ref<const std::string&>();
++        return std::wstring(value.begin(), value.end()) == expected;
++      };
++      if (!sent || !reply.is_object() || !reply.value("ok", false) ||
++          !matches("mapping", secure_frame_mapping_name_) ||
++          !matches("event", secure_frame_event_name_)) {
++        LOG_WARN("Secure capture authorization/lease no longer valid: {}", error);
++        StopSecureDesktopSharedCapture(session_id);
++        return false;
++      }
+     }
+     return true;
+   }
+@@ -2227,7 +2246,16 @@ bool ScreenCapturerWin::StartSecureDesktopSharedCapture(
+     return false;
+   }
+ 
++  const auto private_name = [&](const char* key, const wchar_t* kind) {
++    const auto it = json.find(key);
++    if (it == json.end() || !it->is_string()) return std::wstring{};
++    const auto& value = it->get_ref<const std::string&>();
++    std::wstring name(value.begin(), value.end());
++    return service_security::ValidPrivateFrameName(name, kind) ? name : std::wstring{};
++  };
+   secure_shared_capture_started_ = true;
++  secure_frame_mapping_name_ = private_name("mapping", L"Mapping");
++  secure_frame_event_name_ = private_name("event", L"Ready");
+   secure_shared_session_id_ = session_id;
+   secure_shared_configuration_ = configuration;
+   secure_shared_last_keepalive_ = GetTickCount64();
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.h b/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.h
+index 7211f68c..4608b5af 100644
+--- a/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.h
++++ b/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.h
+@@ -183,6 +183,7 @@ class ScreenCapturerWin : public ScreenCapturer {
+   std::atomic<bool> post_secure_desktop_waiting_for_frame_{false};
+   std::atomic<ULONGLONG> post_secure_desktop_started_tick_{0};
+   std::future<int> capture_task_;
++  std::wstring secure_frame_mapping_name_, secure_frame_event_name_;
+   HANDLE secure_frame_mapping_ = nullptr;
+   HANDLE secure_frame_ready_event_ = nullptr;
+   uint8_t* secure_frame_view_ = nullptr;
+diff --git a/apps/desktop/src/platform/windows/service/main.cpp b/apps/desktop/src/platform/windows/service/main.cpp
+index 892d6892..9a0cd859 100644
+--- a/apps/desktop/src/platform/windows/service/main.cpp
++++ b/apps/desktop/src/platform/windows/service/main.cpp
+@@ -10,6 +10,7 @@
+ #include "platform/windows/executable_path.h"
+ #include "rd_log.h"
+ #include "service_host.h"
++#include "netherdesk_service_security.h"
+ #include "unattended_config.h"
+ 
+ namespace {
+@@ -88,6 +89,21 @@ int main(int argc, char* argv[]) {
+   }
+ 
+   std::string command = argv[1];
++  if ((command == "--service" || command == "--console") &&
++      (!crossdesk::service_security::IsSystemProcess() ||
++       !crossdesk::service_security::RestrictedDllSearch() ||
++       !crossdesk::service_security::LocalInstallationProtected()))
++    return ERROR_ACCESS_DENIED;
++  if (command == "--service" || command == "--console") {
++    const auto log = crossdesk::UnattendedLogPath();
++    std::error_code error;
++    if (!log.is_absolute()) return ERROR_ACCESS_DENIED;
++    const auto directory = log.parent_path() / "service";
++    std::filesystem::create_directories(directory, error);
++    if (error || !std::filesystem::is_directory(directory, error) || error)
++      return ERROR_ACCESS_DENIED;
++    crossdesk::InitLogger(directory);
++  }
+   if (command == "--build-id" && argc == 2) {
+     std::cout << crossdesk::WindowsHostBuildId() << '\n';
+     return 0;
+diff --git a/apps/desktop/src/platform/windows/service/named_pipe_deadline.h b/apps/desktop/src/platform/windows/service/named_pipe_deadline.h
+index a84163bd..9844f70c 100644
+--- a/apps/desktop/src/platform/windows/service/named_pipe_deadline.h
++++ b/apps/desktop/src/platform/windows/service/named_pipe_deadline.h
+@@ -14,6 +14,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include "netherdesk_service_security.h"
++
+ namespace crossdesk {
+ 
+ namespace pipe_deadline_detail {
+@@ -75,7 +77,10 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
+                                        DWORD timeout_ms,
+                                        std::vector<uint8_t>* response,
+                                        std::string* error, DWORD* error_code,
+-                                       bool (*on_missing)(ULONGLONG) = nullptr) {
++                                       bool (*on_missing)(ULONGLONG) = nullptr,
++                                       service_security::Server server = service_security::Server::service,
++                                       DWORD server_session = 0xFFFFFFFF,
++                                       DWORD expected_pid = 0) {
+   using namespace pipe_deadline_detail;
+   response->clear();
+   error->clear();
+@@ -87,8 +92,9 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
+     if (remaining == 0) break;
+     if (WaitNamedPipeW(name.c_str(), remaining)) {
+       pipe.value =
+-          CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+-                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
++          CreateFileW(name.c_str(), GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, nullptr,
++                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
++                      SECURITY_IDENTIFICATION, nullptr);
+       if (pipe.value != INVALID_HANDLE_VALUE) break;
+     }
+     *error_code = GetLastError();
+@@ -109,6 +115,13 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
+     if (*error_code == ERROR_SUCCESS) *error_code = ERROR_SEM_TIMEOUT;
+     return false;
+   }
++  // Verify the actual Windows server before writing any input, especially
++  // login text. A similarly named pipe must never receive credentials.
++  if (!service_security::VerifyServer(pipe.value, server, server_session, expected_pid)) {
++    *error = "pipe_peer_denied";
++    *error_code = ERROR_ACCESS_DENIED;
++    return false;
++  }
+   DWORD mode = PIPE_READMODE_MESSAGE;
+   if (!SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr)) {
+     *error = "pipe_connect_failed";
+diff --git a/apps/desktop/src/platform/windows/service/netherdesk_service_policy.h b/apps/desktop/src/platform/windows/service/netherdesk_service_policy.h
+new file mode 100644
+index 00000000..0f909e37
+--- /dev/null
++++ b/apps/desktop/src/platform/windows/service/netherdesk_service_policy.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++
++namespace crossdesk::service_security {
++enum class Role { unknown, client, service, helper };
++enum class Operation { status, input, rdp_handoff, helper_status, helper_input, capture };
++
++struct Principal {
++  Role role = Role::unknown;
++  bool verified_image = false;
++  bool live = false;
++  bool system = false;
++  bool elevated_admin = false;
++  bool active_console = false;
++  bool session_owner = false;
++  bool service_session = false;  // system service in session zero
++};
++
++// System input must not confer administrator authority on an ordinary GUI,
++// including another process under the same interactive Windows account.
++constexpr bool Allow(const Principal& p, Operation op) {
++  if (!p.verified_image || !p.live) return false;
++  const bool privileged = p.system || p.elevated_admin;
++  const bool console = p.active_console && (p.system || p.session_owner);
++  switch (op) {
++    case Operation::status:
++      return (p.role == Role::client && console) ||
++             (p.role == Role::service && privileged &&
++                 (console || (p.system && p.service_session)));
++    case Operation::input:
++    case Operation::capture:
++      return p.role == Role::client && privileged && console;
++    case Operation::rdp_handoff:
++      return p.role == Role::client && privileged && p.session_owner;
++    case Operation::helper_status:
++    case Operation::helper_input:
++      return p.role == Role::service && p.system && p.service_session;
++  }
++  return false;
++}
++
++// No temporary policy mutation: respect an explicit native policy that
++// already authorizes service generation of the secure attention sequence.
++constexpr bool AllowsServiceSas(bool present, unsigned value) {
++  return present && (value == 1 || value == 3);
++}
++}  // namespace crossdesk::service_security
+diff --git a/apps/desktop/src/platform/windows/service/netherdesk_service_security.h b/apps/desktop/src/platform/windows/service/netherdesk_service_security.h
+new file mode 100644
+index 00000000..098f799d
+--- /dev/null
++++ b/apps/desktop/src/platform/windows/service/netherdesk_service_security.h
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++
++#include <Windows.h>
++#include <Aclapi.h>
++#include <Sddl.h>
++#include <WtsApi32.h>
++#include <objbase.h>
++
++#include <filesystem>
++#include <memory>
++#include <string>
++#include <system_error>
++#include <vector>
++#include "netherdesk_service_policy.h"
++
++namespace crossdesk::service_security {
++namespace fs = std::filesystem;
++
++struct Handle {
++  HANDLE value = nullptr;
++  explicit Handle(HANDLE h = nullptr) : value(h) {}
++  ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
++  Handle(const Handle&) = delete;
++  Handle& operator=(const Handle&) = delete;
++};
++using Local = std::unique_ptr<void, decltype(&LocalFree)>;
++
++inline fs::path ProcessImage(HANDLE process) {
++  std::vector<wchar_t> path(32768);
++  DWORD size = static_cast<DWORD>(path.size());
++  if (!QueryFullProcessImageNameW(process, 0, path.data(), &size) || !size) return {};
++  return fs::path(std::wstring(path.data(), size)).lexically_normal();
++}
++inline bool SamePath(const fs::path& a, const fs::path& b) {
++  if (a.empty() || b.empty()) return false;
++  const auto left = a.lexically_normal().make_preferred().wstring();
++  const auto right = b.lexically_normal().make_preferred().wstring();
++  return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
++}
++inline bool TrustedWriter(PSID sid) {
++  if (!sid || !IsValidSid(sid)) return false;
++  if (IsWellKnownSid(sid, WinLocalSystemSid) ||
++      IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return true;
++  // Windows Modules Installer service SID, not a name resolved from the
++  // candidate directory or an untrusted lookup.
++  PSID raw = nullptr;
++  if (!ConvertStringSidToSidW(
++      L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &raw))
++    return false;
++  Local guard(raw, LocalFree);
++  return EqualSid(sid, raw) != FALSE;
++}
++enum class PathCheck { ancestor, directory, file };
++
++inline bool ProtectedPath(const fs::path& path, PathCheck kind) {
++  const bool directory = kind != PathCheck::file;
++  Handle file(CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++      FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr));
++  if (!file.value || file.value == INVALID_HANDLE_VALUE) return false;
++  BY_HANDLE_FILE_INFORMATION info{};
++  if (!GetFileInformationByHandle(file.value, &info) ||
++      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
++      !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != directory ||
++      (!directory && info.nNumberOfLinks != 1)) return false;
++  PSID owner = nullptr;
++  PACL dacl = nullptr;
++  PSECURITY_DESCRIPTOR descriptor = nullptr;
++  if (GetSecurityInfo(file.value, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION |
++      DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS)
++    return false;
++  Local guard(descriptor, LocalFree);
++  if (!TrustedWriter(owner) || !dacl || !IsValidAcl(dacl)) return false;
++
++  // Conservative effective-write check: do not rely on deny ACE ordering.
++  // Ancestors may allow nonprivileged users to create other child folders,
++  // but must not let those users rename/delete this path or change its ACL.
++  DWORD unsafe = DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD |
++                 FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
++  if (kind != PathCheck::ancestor) unsafe |= FILE_WRITE_DATA | FILE_APPEND_DATA;
++  GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE,
++                           FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
++  for (DWORD i = 0; i < dacl->AceCount; ++i) {
++    void* raw = nullptr;
++    if (!GetAce(dacl, i, &raw)) return false;
++    const auto* header = static_cast<const ACE_HEADER*>(raw);
++    if (header->AceFlags & INHERIT_ONLY_ACE) continue;
++    if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
++    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
++    const auto* ace = reinterpret_cast<const ACCESS_ALLOWED_ACE*>(header);
++    const auto sid = const_cast<DWORD*>(&ace->SidStart);
++    if (!IsValidSid(sid)) return false;
++    DWORD mask = ace->Mask;
++    MapGenericMask(&mask, &mapping);
++    if ((mask & unsafe) && !TrustedWriter(sid)) return false;
++  }
++  return true;
++}
++
++// Check immutable code deployment, not the user's data, cache or settings.
++// The code directory itself must not be writable/deletable by a regular user.
++// Directly adjacent files and the VDD tree also must not grant such access.
++inline bool ProtectedInstallation(const fs::path& executable) {
++  try {
++    const auto code = executable.lexically_normal();
++    if (!code.is_absolute() || code.root_name().wstring().size() != 2 ||
++        code.root_name().wstring()[1] != L':' ||
++        GetDriveTypeW(code.root_path().c_str()) != DRIVE_FIXED) return false;
++    const auto root = code.parent_path();
++    if (root.empty() || root == root.root_path() ||
++        !ProtectedPath(root, PathCheck::directory) ||
++        !ProtectedPath(code, PathCheck::file)) return false;
++    for (auto parent = root.parent_path(); !parent.empty();) {
++      if (!ProtectedPath(parent, PathCheck::ancestor)) return false;
++      const auto next = parent.parent_path();
++      if (next == parent) break;
++      parent = next;
++    }
++    for (const auto* name : {L"CrossDesk.exe", L"crossdesk_service.exe",
++                              L"crossdesk_session_helper.exe"})
++      if (!ProtectedPath(root / name, PathCheck::file)) return false;
++    for (const auto& entry : fs::directory_iterator(root)) {
++      const auto attrs = GetFileAttributesW(entry.path().c_str());
++      if (attrs == INVALID_FILE_ATTRIBUTES) return false;
++      const auto name = entry.path().filename().wstring();
++      // User-owned ordinary data/log files are not executable dependencies.
++      // A privileged service logs to its own profile, never those directories.
++      if ((_wcsicmp(name.c_str(), L"data") == 0 ||
++           _wcsicmp(name.c_str(), L"logs") == 0) && (attrs & FILE_ATTRIBUTE_DIRECTORY))
++        continue;
++      if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) return false;
++      if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
++        if (!ProtectedPath(entry.path(), PathCheck::directory)) return false;
++        for (const auto& child : fs::recursive_directory_iterator(entry.path())) {
++          const auto sub = GetFileAttributesW(child.path().c_str());
++          if (sub == INVALID_FILE_ATTRIBUTES || (sub & FILE_ATTRIBUTE_REPARSE_POINT) ||
++              !ProtectedPath(child.path(), (sub & FILE_ATTRIBUTE_DIRECTORY) ?
++                  PathCheck::directory : PathCheck::file)) return false;
++        }
++      } else if (!ProtectedPath(entry.path(), PathCheck::file)) return false;
++    }
++    return true;
++  } catch (...) { return false; }
++}
++inline bool LocalInstallationProtected() {
++  static const bool valid = ProtectedInstallation(ProcessImage(GetCurrentProcess()));
++  return valid;
++}
++inline bool RestrictedDllSearch() {
++  return SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
++                                  LOAD_LIBRARY_SEARCH_SYSTEM32) != FALSE;
++}
++
++inline std::vector<BYTE> TokenInfo(HANDLE token, TOKEN_INFORMATION_CLASS type) {
++  DWORD bytes = 0;
++  GetTokenInformation(token, type, nullptr, 0, &bytes);
++  if (!bytes || bytes > 1024 * 1024) return {};
++  std::vector<BYTE> data(bytes);
++  if (!GetTokenInformation(token, type, data.data(), bytes, &bytes)) return {};
++  return data;
++}
++inline bool ElevatedAdministrator(HANDLE token) {
++  TOKEN_ELEVATION elevation{};
++  DWORD size = 0;
++  if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) ||
++      !elevation.TokenIsElevated) return false;
++  const auto groups = TokenInfo(token, TokenGroups);
++  if (groups.empty()) return false;
++  const auto* list = reinterpret_cast<const TOKEN_GROUPS*>(groups.data());
++  for (DWORD i = 0; i < list->GroupCount; ++i) {
++    const auto& entry = list->Groups[i];
++    if ((entry.Attributes & SE_GROUP_ENABLED) &&
++        !(entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
++        IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid)) return true;
++  }
++  return false;
++}
++inline bool LocalProcessPrivileged() {
++  Handle token;
++  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return false;
++  const auto user = TokenInfo(token.value, TokenUser);
++  return !user.empty() && (IsWellKnownSid(
++      reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, WinLocalSystemSid) ||
++      ElevatedAdministrator(token.value));
++}
++inline bool IsSystemProcess() {
++  Handle token;
++  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return false;
++  const auto data = TokenInfo(token.value, TokenUser);
++  return !data.empty() && IsWellKnownSid(
++      reinterpret_cast<const TOKEN_USER*>(data.data())->User.Sid, WinLocalSystemSid);
++}
++
++struct Peer {
++  Principal principal;
++  DWORD pid = 0;
++  DWORD session = 0xFFFFFFFF;
++  std::shared_ptr<void> process;
++};
++
++inline bool InspectPeer(ULONG pid, Peer& peer, DWORD extra_access = 0) {
++  peer = {};
++  if (!pid || !LocalInstallationProtected()) return false;
++  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | extra_access,
++                               FALSE, pid);
++  if (!process) return false;
++  peer.process = std::shared_ptr<void>(process, [](void* h) { CloseHandle(h); });
++  if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return false;
++  const auto root = ProcessImage(GetCurrentProcess()).parent_path();
++  const auto path = ProcessImage(process);
++  for (auto role : {Role::client, Role::service, Role::helper}) {
++    const auto* name = role == Role::client ? L"CrossDesk.exe" :
++        role == Role::service ? L"crossdesk_service.exe" : L"crossdesk_session_helper.exe";
++    if (SamePath(root / name, path)) { peer.principal.role = role; break; }
++  }
++  if (peer.principal.role == Role::unknown) return false;
++  Handle token;
++  if (!OpenProcessToken(process, TOKEN_QUERY, &token.value)) return false;
++  const auto data = TokenInfo(token.value, TokenUser);
++  if (data.empty()) return false;
++  const PSID sid = reinterpret_cast<const TOKEN_USER*>(data.data())->User.Sid;
++  DWORD token_session = 0xFFFFFFFF, size = 0;
++  if (!GetTokenInformation(token.value, TokenSessionId, &token_session,
++      sizeof(token_session), &size) || !ProcessIdToSessionId(pid, &peer.session) ||
++      peer.session != token_session) return false;
++  peer.pid = pid;
++  peer.principal.verified_image = true;
++  peer.principal.live = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
++  peer.principal.system = IsWellKnownSid(sid, WinLocalSystemSid) != FALSE;
++  peer.principal.elevated_admin = ElevatedAdministrator(token.value);
++  peer.principal.active_console = peer.session != 0 && peer.session == WTSGetActiveConsoleSessionId();
++  peer.principal.service_session = peer.session == 0;
++  // A normal caller cannot ask WTS for another user's token. Only the
++  // SYSTEM server uses this check when establishing local client identity.
++  if (!peer.principal.system && peer.session != 0) {
++    Handle owner;
++    if (WTSQueryUserToken(peer.session, &owner.value)) {
++      const auto owner_data = TokenInfo(owner.value, TokenUser);
++      peer.principal.session_owner = !owner_data.empty() &&
++          EqualSid(sid, reinterpret_cast<const TOKEN_USER*>(owner_data.data())->User.Sid);
++    }
++  }
++  return peer.principal.live;
++}
++inline bool ReadClient(HANDLE pipe, Peer& peer) {
++  ULONG pid = 0, session = 0xFFFFFFFF;
++  return GetNamedPipeClientProcessId(pipe, &pid) &&
++      GetNamedPipeClientSessionId(pipe, &session) &&
++      InspectPeer(pid, peer) && peer.session == session;
++}
++enum class Server { service, status_helper, secure_helper };
++inline bool VerifyServer(HANDLE pipe, Server server, DWORD session = 0xFFFFFFFF,
++                         DWORD expected_pid = 0) {
++  ULONG pid = 0;
++  Peer peer;
++  if (!GetNamedPipeServerProcessId(pipe, &pid) ||
++      (expected_pid && pid != expected_pid) || !InspectPeer(pid, peer)) return false;
++  const auto& p = peer.principal;
++  if (server == Server::service)
++    return p.role == Role::service && p.system && p.service_session;
++  if (p.role != Role::helper || peer.session != session || !p.active_console) return false;
++  if (server == Server::secure_helper) return p.system;
++  return p.session_owner && !p.system;
++}
++
++inline std::wstring PrivateFrameName(const wchar_t* kind) {
++  GUID guid{};
++  wchar_t encoded[40]{};
++  if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, encoded, 40)) return {};
++  return std::wstring(L"Global\\CrossDesk.PrivateFrame.") + kind + L"." + encoded;
++}
++inline bool ValidPrivateFrameName(const std::wstring& name, const wchar_t* kind) {
++  const std::wstring prefix = std::wstring(L"Global\\CrossDesk.PrivateFrame.") + kind + L".";
++  if (name.rfind(prefix, 0) != 0 || name.size() != prefix.size() + 38) return false;
++  GUID parsed{};
++  return SUCCEEDED(CLSIDFromString(name.substr(prefix.size()).c_str(), &parsed));
++}
++}  // namespace crossdesk::service_security
+diff --git a/apps/desktop/src/platform/windows/service/service_host.cpp b/apps/desktop/src/platform/windows/service/service_host.cpp
+index 04bb55ff..9b2f1ca1 100644
+--- a/apps/desktop/src/platform/windows/service/service_host.cpp
++++ b/apps/desktop/src/platform/windows/service/service_host.cpp
+@@ -26,6 +26,7 @@
+ #include "interactive_desktop.h"
+ #include "desktop_transition_policy.h"
+ #include "named_pipe_deadline.h"
++#include "netherdesk_service_security.h"
+ #include "path_manager.h"
+ #include "platform/single_instance.h"
+ #include "platform/windows/executable_path.h"
+@@ -123,12 +124,17 @@ void InitializeServiceLogger() {
+   static std::once_flag once_flag;
+   std::call_once(once_flag, []() {
+     PathManager path_manager("CrossDesk");
+-    std::filesystem::path log_path = path_manager.GetLogPath() / "service";
++    // SYSTEM never writes rotating logs into a user-controlled portable folder.
++    const auto base = service_security::IsSystemProcess()
++        ? UnattendedLogPath().parent_path() : path_manager.GetLogPath();
++    if (base.empty()) return;
++    std::filesystem::path log_path = base / "service";
+     if (!log_path.empty() && path_manager.CreateDirectories(log_path)) {
+       InitLogger(log_path);
+       return;
+     }
+-    InitLogger("logs/service");
++    // Do not fall back to a relative path for a privileged process.
++    if (!service_security::IsSystemProcess()) InitLogger("logs/service");
+   });
+ }
+ 
+@@ -306,12 +312,16 @@ ServiceInstallResult GrantCrossDeskServiceStartAccessToAuthenticatedUsers(SC_HAN
+ std::string QueryNamedPipeMessage(const std::wstring& pipe_name,
+                                   const std::string& command,
+                                   DWORD timeout_ms,
+-                                  bool (*on_missing)(ULONGLONG) = nullptr) {
++                                  bool (*on_missing)(ULONGLONG) = nullptr,
++                                  service_security::Server server = service_security::Server::service,
++                                  DWORD server_session = 0xFFFFFFFF,
++                                  DWORD expected_pid = 0) {
+   std::vector<uint8_t> response;
+   std::string error;
+   DWORD code = ERROR_SUCCESS;
+   if (!QueryNamedPipeWithDeadline(pipe_name, command, timeout_ms,
+-                                  &response, &error, &code, on_missing)) {
++                                  &response, &error, &code, on_missing, server,
++                                  server_session, expected_pid)) {
+     return BuildErrorJson(error.c_str(), code);
+   }
+   return std::string(response.begin(), response.end());
+@@ -741,7 +751,7 @@ bool QuerySoftwareSasGeneration(DWORD* value_out, bool* existed_out) {
+   constexpr wchar_t kPolicyKey[] =
+       L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPolicyKey, 0,
+-                    KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
++                    KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+     return false;
+   }
+ 
+@@ -750,7 +760,7 @@ bool QuerySoftwareSasGeneration(DWORD* value_out, bool* existed_out) {
+   DWORD type = REG_DWORD;
+   LONG result = RegQueryValueExW(key, L"SoftwareSASGeneration", nullptr, &type,
+                                  reinterpret_cast<LPBYTE>(&value), &value_size);
+-  if (result == ERROR_SUCCESS && type == REG_DWORD) {
++  if (result == ERROR_SUCCESS && type == REG_DWORD && value_size == sizeof(value)) {
+     *value_out = value;
+     *existed_out = true;
+   }
+@@ -759,49 +769,19 @@ bool QuerySoftwareSasGeneration(DWORD* value_out, bool* existed_out) {
+   return true;
+ }
+ 
+-bool SetSoftwareSasGeneration(DWORD value) {
+-  HKEY key = nullptr;
+-  constexpr wchar_t kPolicyKey[] =
+-      L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+-  DWORD disposition = 0;
+-  LONG result = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kPolicyKey, 0, nullptr, 0,
+-                                KEY_SET_VALUE, nullptr, &key, &disposition);
+-  if (result != ERROR_SUCCESS) {
+-    return false;
+-  }
+-
+-  result = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD,
+-                          reinterpret_cast<const BYTE*>(&value), sizeof(value));
+-  RegCloseKey(key);
+-  return result == ERROR_SUCCESS;
+-}
+-
+-bool RestoreSoftwareSasGeneration(DWORD original_value, bool existed_before) {
+-  HKEY key = nullptr;
+-  constexpr wchar_t kPolicyKey[] =
+-      L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+-  LONG result =
+-      RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPolicyKey, 0, KEY_SET_VALUE, &key);
+-  if (result != ERROR_SUCCESS) {
+-    return false;
+-  }
+-
+-  if (!existed_before) {
+-    result = RegDeleteValueW(key, L"SoftwareSASGeneration");
+-    RegCloseKey(key);
+-    return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+-  }
+-
+-  result = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD,
+-                          reinterpret_cast<const BYTE*>(&original_value),
+-                          sizeof(original_value));
+-  RegCloseKey(key);
+-  return result == ERROR_SUCCESS;
+-}
+-
+ SasResult SendSasNow() {
+   SasResult result;
+-  HMODULE sas_module = LoadLibraryW(L"sas.dll");
++  DWORD configured = 0;
++  bool present = false;
++  if (!QuerySoftwareSasGeneration(&configured, &present) ||
++      !service_security::AllowsServiceSas(present, configured)) {
++    result.error = "sas_policy_not_allowed";
++    result.error_code = ERROR_ACCESS_DENIED;
++    return result;
++  }
++  // Never modify SoftwareSASGeneration. A crash cannot leave a weaker
++  // policy behind; policy remains under the administrator's control.
++  HMODULE sas_module = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (sas_module == nullptr) {
+     result.error = "sas_dll_unavailable";
+     result.error_code = GetLastError();
+@@ -817,28 +797,8 @@ SasResult SendSasNow() {
+     return result;
+   }
+ 
+-  DWORD original_value = 0;
+-  bool existed_before = false;
+-  bool queried = QuerySoftwareSasGeneration(&original_value, &existed_before);
+-  bool mutated_policy = false;
+-  if (queried) {
+-    if (!existed_before || (original_value != 1 && original_value != 3)) {
+-      if (!SetSoftwareSasGeneration(1)) {
+-        result.error = "set_software_sas_generation_failed";
+-        result.error_code = GetLastError();
+-        FreeLibrary(sas_module);
+-        return result;
+-      }
+-      mutated_policy = true;
+-    }
+-  }
+-
+   send_sas(FALSE);
+ 
+-  if (mutated_policy) {
+-    RestoreSoftwareSasGeneration(original_value, existed_before);
+-  }
+-
+   FreeLibrary(sas_module);
+   result.success = true;
+   return result;
+@@ -853,7 +813,7 @@ struct PipeSecurityAttributes {
+   }
+ 
+   bool Initialize() {
+-    constexpr wchar_t kPipeSddl[] = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
++    constexpr wchar_t kPipeSddl[] = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)";
+     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+             kPipeSddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
+       return false;
+@@ -880,10 +840,23 @@ struct KernelObjectSecurityAttributes {
+     }
+   }
+ 
+-  bool Initialize() {
+-    constexpr wchar_t kObjectSddl[] = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
++  bool Initialize(DWORD session_id, bool system_only) {
++    std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
++    if (!system_only) {
++      service_security::Handle token;
++      if (!WTSQueryUserToken(session_id, &token.value)) return false;
++      const auto data = service_security::TokenInfo(token.value, TokenUser);
++      if (data.empty()) return false;
++      LPWSTR sid = nullptr;
++      if (!ConvertSidToStringSidW(
++          reinterpret_cast<const TOKEN_USER*>(data.data())->User.Sid, &sid)) return false;
++      sddl += L"(A;;0x00100000;;;";
++      sddl += sid;
++      sddl += L")";
++      LocalFree(sid);
++    }
+     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+-            kObjectSddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
++            sddl.c_str(), SDDL_REVISION_1, &security_descriptor_, nullptr)) {
+       return false;
+     }
+ 
+@@ -986,6 +959,12 @@ int CrossDeskServiceHost::RunInConsole() {
+ }
+ 
+ int CrossDeskServiceHost::InitializeRuntime() {
++  if (!service_security::LocalInstallationProtected() ||
++      !service_security::IsSystemProcess() ||
++      !service_security::RestrictedDllSearch()) {
++    LOG_ERROR("Protected SYSTEM service deployment required; no service endpoints started");
++    return ERROR_ACCESS_DENIED;
++  }
+   if (IsUnattendedEnabled()) {
+     std::string directory_diagnostic;
+     bool directory_repaired = false;
+@@ -1014,7 +993,7 @@ int CrossDeskServiceHost::InitializeRuntime() {
+       L"Global\\CrossDeskServiceLifetime-" + std::wstring(lifetime_guid);
+   PSECURITY_DESCRIPTOR lifetime_descriptor = nullptr;
+   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+-          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)", SDDL_REVISION_1,
++          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)", SDDL_REVISION_1,
+           &lifetime_descriptor, nullptr))
+     return static_cast<int>(GetLastError());
+   SECURITY_ATTRIBUTES lifetime_attributes{sizeof(SECURITY_ATTRIBUTES),
+@@ -1242,7 +1221,8 @@ void CrossDeskServiceHost::ClientProcessMonitorLoop() {
+ bool CrossDeskServiceHost::LaunchUnattendedHost(DWORD session_id) {
+   std::string directory_diagnostic;
+   bool directory_repaired = false;
+-  if (!IsLocalSystemProcess() ||
++  if (!service_security::ProtectedInstallation(platform::CurrentExecutablePath()) ||
++      !IsLocalSystemProcess() ||
+       !RepairUnattendedDirectory(false, &directory_diagnostic,
+                                  &directory_repaired)) {
+     LOG_ERROR(
+@@ -1438,12 +1418,11 @@ int CrossDeskServiceHost::RunServiceLoop(bool as_service) {
+ 
+ void CrossDeskServiceHost::IpcServerLoop() {
+   PipeSecurityAttributes security_attributes;
+-  SECURITY_ATTRIBUTES* pipe_attributes = nullptr;
+-  if (security_attributes.Initialize()) {
+-    pipe_attributes = security_attributes.get();
+-  } else {
+-    LOG_WARN("Pipe security initialization failed, error={}", GetLastError());
++  if (!security_attributes.Initialize()) {
++    LOG_ERROR("Pipe security initialization failed; service IPC unavailable");
++    return;
+   }
++  SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
+ 
+   HANDLE pipe = INVALID_HANDLE_VALUE;
+   pipe_deadline_detail::Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+@@ -1457,8 +1436,10 @@ void CrossDeskServiceHost::IpcServerLoop() {
+     // made high-rate mouse clients observe FILE_NOT_FOUND and sleep on retries.
+     if (pipe == INVALID_HANDLE_VALUE) {
+       pipe = CreateNamedPipeW(
+-          kCrossDeskServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+-          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
++          kCrossDeskServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
++              FILE_FLAG_FIRST_PIPE_INSTANCE,
++          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
++          1, 4096, 4096, 0,
+           pipe_attributes);
+     }
+     if (pipe == INVALID_HANDLE_VALUE) {
+@@ -1501,6 +1482,11 @@ void CrossDeskServiceHost::IpcServerLoop() {
+       }
+     }
+ 
++    service_security::Peer candidate;
++    if (!service_security::ReadClient(pipe, candidate)) {
++      DisconnectNamedPipe(pipe);
++      continue;
++    }
+     char buffer[kSecureInputCommandBufferBytes] = {0};
+     DWORD bytes_read = 0;
+     DWORD transfer_error = ERROR_SUCCESS;
+@@ -1521,6 +1507,7 @@ void CrossDeskServiceHost::IpcServerLoop() {
+               pipe, overlapped.hEvent, true, const_cast<char*>(response.data()),
+               static_cast<DWORD>(response.size()), GetTickCount64() + 1000,
+               &bytes_written, &transfer_error)) {
++        // A message-mode disconnect discards unread data. Preserve the reply.
+         FlushFileBuffers(pipe);
+       }
+     }
+@@ -1742,8 +1729,8 @@ std::wstring CrossDeskServiceHost::GetSessionHelperPath() const {
+ }
+ 
+ std::wstring CrossDeskServiceHost::GetSessionHelperStopEventName(
+-    DWORD session_id) const {
+-  return L"Global\\CrossDeskSessionHelperStop-" + std::to_wstring(session_id);
++    [[maybe_unused]] DWORD session_id) const {
++  return service_security::PrivateFrameName(L"SessionStop");
+ }
+ 
+ std::wstring CrossDeskServiceHost::GetSecureInputHelperPath() const {
+@@ -1751,9 +1738,8 @@ std::wstring CrossDeskServiceHost::GetSecureInputHelperPath() const {
+ }
+ 
+ std::wstring CrossDeskServiceHost::GetSecureInputHelperStopEventName(
+-    DWORD session_id) const {
+-  return L"Global\\CrossDeskSecureInputHelperStop-" +
+-         std::to_wstring(session_id);
++    [[maybe_unused]] DWORD session_id) const {
++  return service_security::PrivateFrameName(L"InputStop");
+ }
+ 
+ void CrossDeskServiceHost::ReapSessionHelper() {
+@@ -1903,6 +1889,8 @@ void CrossDeskServiceHost::StopSecureInputHelper() {
+ }
+ 
+ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
++  if (!service_security::ProtectedInstallation(platform::CurrentExecutablePath()))
++    return false;
+   std::wstring helper_path = GetSessionHelperPath();
+   if (helper_path.empty() || !std::filesystem::exists(helper_path)) {
+     std::lock_guard<std::mutex> lock(state_mutex_);
+@@ -1913,13 +1901,16 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
+ 
+   std::wstring stop_event_name = GetSessionHelperStopEventName(session_id);
+   KernelObjectSecurityAttributes event_security;
+-  SECURITY_ATTRIBUTES* event_attributes = nullptr;
+-  if (event_security.Initialize()) {
+-    event_attributes = event_security.get();
+-  }
++  if (stop_event_name.empty() || !event_security.Initialize(session_id, false))
++    return false;
++  SECURITY_ATTRIBUTES* event_attributes = event_security.get();
+ 
+   HANDLE stop_event_handle =
+       CreateEventW(event_attributes, TRUE, FALSE, stop_event_name.c_str());
++  if (stop_event_handle && GetLastError() == ERROR_ALREADY_EXISTS) {
++    CloseHandle(stop_event_handle);
++    return false;
++  }
+   if (stop_event_handle == nullptr) {
+     std::lock_guard<std::mutex> lock(state_mutex_);
+     session_helper_last_error_ = "create_helper_stop_event_failed";
+@@ -2019,6 +2010,8 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
+ bool CrossDeskServiceHost::LaunchSecureInputHelper(
+     DWORD session_id, const std::string& interactive_stage,
+     const std::string& interactive_desktop) {
++  if (!service_security::ProtectedInstallation(platform::CurrentExecutablePath()))
++    return false;
+   std::wstring helper_path = GetSecureInputHelperPath();
+   if (helper_path.empty() || !std::filesystem::exists(helper_path)) {
+     std::lock_guard<std::mutex> lock(state_mutex_);
+@@ -2029,13 +2022,16 @@ bool CrossDeskServiceHost::LaunchSecureInputHelper(
+ 
+   std::wstring stop_event_name = GetSecureInputHelperStopEventName(session_id);
+   KernelObjectSecurityAttributes event_security;
+-  SECURITY_ATTRIBUTES* event_attributes = nullptr;
+-  if (event_security.Initialize()) {
+-    event_attributes = event_security.get();
+-  }
++  if (stop_event_name.empty() || !event_security.Initialize(session_id, true))
++    return false;
++  SECURITY_ATTRIBUTES* event_attributes = event_security.get();
+ 
+   HANDLE stop_event_handle =
+       CreateEventW(event_attributes, TRUE, FALSE, stop_event_name.c_str());
++  if (stop_event_handle && GetLastError() == ERROR_ALREADY_EXISTS) {
++    CloseHandle(stop_event_handle);
++    return false;
++  }
+   if (stop_event_handle == nullptr) {
+     std::lock_guard<std::mutex> lock(state_mutex_);
+     secure_input_helper_last_error_ =
+@@ -2159,11 +2155,13 @@ void CrossDeskServiceHost::EnsureSessionHelper() {
+ 
+ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
+   DWORD target_session_id = 0xFFFFFFFF;
++  DWORD target_pid = 0;
+   bool helper_running = false;
+   uint64_t generation = 0;
+   {
+     std::lock_guard<std::mutex> lock(state_mutex_);
+     target_session_id = session_helper_session_id_;
++    target_pid = session_helper_process_id_;
+     helper_running = session_helper_running_;
+     generation = session_state_generation_;
+   }
+@@ -2177,7 +2175,8 @@ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
+ 
+   std::string response = QueryNamedPipeMessage(
+       GetCrossDeskSessionHelperPipeName(target_session_id),
+-      kCrossDeskSessionHelperStatusCommand, 300);
++      kCrossDeskSessionHelperStatusCommand, 300, nullptr,
++      service_security::Server::status_helper, target_session_id, target_pid);
+   Json json = Json::parse(response, nullptr, false);
+   if (json.is_discarded()) {
+     std::lock_guard<std::mutex> lock(state_mutex_);
+@@ -2307,9 +2306,18 @@ void CrossDeskServiceHost::RecordSessionEvent(DWORD event_type,
+ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
+                                                  DWORD client_session_id,
+                                                  HANDLE client_pipe) {
++  service_security::Peer client;
++  if (!service_security::ReadClient(client_pipe, client) ||
++      client.session != client_session_id)
++    return BuildErrorJson("service_client_denied", ERROR_ACCESS_DENIED);
++  const auto& principal = client.principal;
++  using service_security::Allow;
++  using service_security::Operation;
+   // Password text is case/whitespace sensitive. Parse before normalizing the
+   // legacy command verbs, and never accept the caller's desktop selection.
+   if (command.rfind(kSecureTextInputCommandPrefix, 0) == 0) {
++    if (!Allow(principal, Operation::input))
++      return BuildErrorJson("service_input_denied", ERROR_ACCESS_DENIED);
+     SecureTextInputRequest request;
+     if (!ParseSecureTextInputCommand(command, request))
+       return BuildErrorJson("invalid_text_input");
+@@ -2317,6 +2325,8 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
+   }
+   std::string normalized = ToLower(Trim(command));
+   if (normalized == kRdpHandoffCommand) {
++    if (!Allow(principal, Operation::rdp_handoff))
++      return BuildErrorJson("service_client_denied", ERROR_ACCESS_DENIED);
+     bool observed_rdp = false;
+     {
+       std::lock_guard<std::mutex> lock(state_mutex_);
+@@ -2335,6 +2345,10 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
+     return Json{{"ok", true}, {"rdp_handoff", result.already_console ?
+                   "already_console" : "requested"}, {"session_id", client_session_id}}.dump();
+   }
++  const bool status = normalized == "ping" || normalized == "host-presence" ||
++                      normalized == "runtime-builds" || normalized == "status";
++  if (!Allow(principal, status ? Operation::status : Operation::input))
++    return BuildErrorJson("service_client_denied", ERROR_ACCESS_DENIED);
+   if (normalized == "ping") {
+     return "{\"ok\":true,\"reply\":\"pong\"}";
+   }
+@@ -2724,6 +2738,7 @@ std::string CrossDeskServiceHost::ResolveSecureInputTarget(
+     }
+     if (auto error = AwaitInteractiveSample(lock, client_session_id); !error.empty()) return error;
+     target.session_id = active_session_id_;
++    target.helper_pid = secure_input_helper_process_id_;
+     target.stage = ResolveInteractiveStageLocked();
+     target.desktop = ResolveInteractiveDesktopLocked(target.stage);
+     helper_running = secure_input_helper_running_ &&
+@@ -2763,7 +2778,8 @@ std::string CrossDeskServiceHost::SendSecureDesktopKeyboardInput(
+       BuildSecureInputHelperKeyboardCommand(key_code, is_down, scan_code,
+                                             extended, target.stage,
+                                             target.desktop),
+-      1000);
++      1000, nullptr, service_security::Server::secure_helper,
++      target.session_id, target.helper_pid);
+ }
+ 
+ std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
+@@ -2776,7 +2792,8 @@ std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
+       GetCrossDeskSecureInputHelperPipeName(target.session_id),
+       BuildSecureInputHelperMouseCommand(x, y, wheel, flag, relative, target.stage,
+                                          target.desktop),
+-      1000);
++      1000, nullptr, service_security::Server::secure_helper,
++      target.session_id, target.helper_pid);
+ }
+ 
+ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
+@@ -2786,7 +2803,8 @@ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
+   if (!error.empty()) return error;
+   return QueryNamedPipeMessage(
+       GetCrossDeskSecureInputHelperPipeName(target.session_id),
+-      BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000);
++      BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000, nullptr, service_security::Server::secure_helper,
++      target.session_id, target.helper_pid);
+ }
+ 
+ ServiceRegistrationState QueryCrossDeskServiceRegistration(
+@@ -2869,6 +2887,8 @@ using ServiceHandle = std::unique_ptr<std::remove_pointer_t<SC_HANDLE>,
+                                       decltype(&CloseServiceHandle)>;
+ 
+ ServiceInstallResult RegisterService(const std::wstring& binary_path, DWORD start_type) {
++  if (!service_security::ProtectedInstallation(binary_path))
++    return {ERROR_ACCESS_DENIED, "Protected installation directory required"};
+   const std::wstring command = L"\"" + binary_path + L"\" --service";
+   // Updating an existing registration does not require permission to create
+   // services. Request only the rights used for configuration, ACL and recovery.
+@@ -2951,6 +2971,10 @@ ServiceInstallResult InstallFromCommand(const std::wstring& binary_path) {
+ }  // namespace
+ 
+ int RunServiceInstallCommand(const std::wstring& binary_path) {
++  if (!service_security::ProtectedInstallation(binary_path)) {
++    std::cerr << "Protected installation directory required; service was not registered.\n";
++    return ERROR_ACCESS_DENIED;
++  }
+   // The installer captures console output even when the user log is unwritable.
+   std::shared_ptr<spdlog::logger> logger;
+   try {
+@@ -3027,6 +3051,10 @@ bool SetCrossDeskServiceStartType(DWORD start_type) {
+ }
+ 
+ bool RepairCrossDeskService(const std::wstring& binary_path) {
++  if (!service_security::ProtectedInstallation(binary_path)) {
++    LOG_ERROR("Service repair refused: protected installation directory required");
++    return false;
++  }
+   const std::filesystem::path service_path(binary_path);
+   std::error_code error;
+   if (!std::filesystem::is_regular_file(service_path, error) ||
+@@ -3059,6 +3087,11 @@ bool StartAndWaitForCrossDeskService() {
+ }
+ 
+ bool StartCrossDeskService() {
++  const auto service_binary = platform::SiblingExecutablePath(L"crossdesk_service.exe");
++  if (!service_security::ProtectedInstallation(service_binary) ||
++      QueryCrossDeskServiceRegistration(service_binary.wstring()) !=
++          ServiceRegistrationState::current) return false;
++
+   SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+   if (manager == nullptr) {
+     LOG_ERROR("OpenSCManagerW failed, error={}", GetLastError());
+@@ -3231,6 +3264,10 @@ bool StartMissingInputService(ULONGLONG deadline) {
+ }
+ 
+ std::string QueryDesktopInput(const std::string& command, DWORD timeout_ms) {
++  if (!service_security::LocalInstallationProtected() ||
++      !service_security::LocalProcessPrivileged())
++    return BuildErrorJson("service_input_denied", ERROR_ACCESS_DENIED);
++
+   const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+   for (;;) {
+     const auto now = GetTickCount64();
+diff --git a/apps/desktop/src/platform/windows/service/service_host.h b/apps/desktop/src/platform/windows/service/service_host.h
+index ed5c5783..e2d2670d 100644
+--- a/apps/desktop/src/platform/windows/service/service_host.h
++++ b/apps/desktop/src/platform/windows/service/service_host.h
+@@ -83,6 +83,7 @@ class CrossDeskServiceHost {
+   std::string BuildStatusResponse(DWORD client_session_id);
+   std::string SendSecureAttentionSequence(DWORD client_session_id);
+   struct SecureInputTarget {
++    DWORD helper_pid = 0;
+     DWORD session_id = 0xFFFFFFFF;
+     std::string stage;
+     std::string desktop;
+diff --git a/apps/desktop/src/platform/windows/service/service_query_worker.h b/apps/desktop/src/platform/windows/service/service_query_worker.h
+index 67bbbadc..a1a660a6 100644
+--- a/apps/desktop/src/platform/windows/service/service_query_worker.h
++++ b/apps/desktop/src/platform/windows/service/service_query_worker.h
+@@ -38,6 +38,8 @@ class ServiceQueryWorker {
+             });
+             if (stopping_) return;
+             const std::string command = sas_ ? "sas" : "status";
++            const auto authorize = std::move(sas_authorize_);
++            sas_authorize_ = {};
+             (sas_ ? sas_ : status_) = false;
+             const uint64_t generation = generation_;
+             running_command_ = command;
+@@ -45,7 +47,9 @@ class ServiceQueryWorker {
+             lock.unlock();
+             ServiceQueryResult result;
+             try {
+-              result = query(command);
++              if (command == "sas" && (!authorize || !authorize()))
++                result.response = R"({"ok":false,"error":"service_authorization_expired"})";
++              else result = query(command);
+             } catch (...) {
+               result.response = R"({"ok":false,"error":"service_query_failed"})";
+             }
+@@ -75,8 +79,10 @@ class ServiceQueryWorker {
+     wake_.notify_one();
+   }
+ 
+-  void RequestSas() {
++  void RequestSas(std::function<bool()> authorize) {
+     std::lock_guard lock(mutex_);
++    if (!authorize) return;
++    sas_authorize_ = std::move(authorize);
+     // A pre-SAS status must not overwrite the optimistic secure-desktop state.
+     ++generation_;
+     status_ = false;
+@@ -96,6 +102,7 @@ class ServiceQueryWorker {
+     std::lock_guard lock(mutex_);
+     ++generation_;
+     status_ = sas_ = false;
++    sas_authorize_ = {};
+     result_.reset();
+   }
+ 
+@@ -105,6 +112,7 @@ class ServiceQueryWorker {
+   bool stopping_ = false, status_ = false, sas_ = false;
+   uint64_t generation_ = 0, running_generation_ = 0;
+   std::string running_command_;
++  std::function<bool()> sas_authorize_;
+   std::optional<ServiceQueryResult> result_;
+   std::thread thread_;
+ };
+diff --git a/apps/desktop/src/platform/windows/service/session_helper_main.cpp b/apps/desktop/src/platform/windows/service/session_helper_main.cpp
+index 0fdfa4e6..c060d4d6 100644
+--- a/apps/desktop/src/platform/windows/service/session_helper_main.cpp
++++ b/apps/desktop/src/platform/windows/service/session_helper_main.cpp
+@@ -23,6 +23,7 @@
+ #include "absolute_mouse_coordinates.h"
+ #include "interactive_desktop.h"
+ #include "named_pipe_deadline.h"
++#include "netherdesk_service_security.h"
+ #include "path_manager.h"
+ #include "platform/path_backend.h"
+ #include "rd_log.h"
+@@ -104,6 +105,9 @@ struct SecureSharedCaptureState {
+   HANDLE frame_mapping = nullptr;
+   HANDLE frame_ready_event = nullptr;
+   uint8_t* frame_view = nullptr;
++  size_t frame_view_size = 0;
++  std::wstring frame_mapping_name, frame_event_name;
++  std::mutex admission;
+   uint32_t sequence = 0;
+   std::atomic<ULONGLONG> last_owner_refresh{0};
+   std::atomic<int> frame_rate{30};
+@@ -120,7 +124,7 @@ struct IpcSecurityAttributes {
+   }
+ 
+   bool Initialize(const wchar_t* sddl =
+-                      L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)") {
++                      L"D:P(A;;GA;;;SY)(A;;GA;;;BA)") {
+     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+             sddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
+       return false;
+@@ -139,8 +143,9 @@ struct IpcSecurityAttributes {
+   PSECURITY_DESCRIPTOR security_descriptor_ = nullptr;
+ };
+ 
+-void InitializeHelperLogger() {
++bool InitializeHelperLogger() {
+   static std::once_flag once_flag;
++  static bool initialized = false;
+   std::call_once(once_flag, []() {
+     crossdesk::PathManager path_manager("CrossDesk");
+     const auto initialize = [&](const std::filesystem::path& log_path) {
+@@ -155,13 +160,22 @@ void InitializeHelperLogger() {
+         return false;
+       }
+     };
+-    if (initialize(path_manager.GetLogPath() / "session_helper")) return;
++    // SYSTEM capture must never open a log in a user-writable portable folder.
++    if (crossdesk::service_security::IsSystemProcess()) {
++      const auto path = crossdesk::platform::GetLogPath("CrossDesk");
++      initialized = path.is_absolute() && initialize(path / "session_helper");
++      return;
++    }
++    if (initialize(path_manager.GetLogPath() / "session_helper")) {
++      initialized = true;
++      return;
++    }
+     // The ordinary session helper uses the user's token. A portable helper
+     // installed in Program Files cannot append to a SYSTEM-owned capture log.
+-    if (initialize(crossdesk::platform::GetLogPath("CrossDesk") /
+-                   "session_helper")) return;
+-    InitLogger("logs/session_helper");
++    initialized = initialize(crossdesk::platform::GetLogPath("CrossDesk") /
++                             "session_helper") || initialize("logs/session_helper");
+   });
++  return initialized;
+ }
+ 
+ void EnablePerMonitorDpiAwareness() {
+@@ -465,18 +479,17 @@ std::string BuildHelperStatusResponse(HelperState* helper_state) {
+ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
+                          HelperState* helper_state) {
+   IpcSecurityAttributes security_attributes;
+-  SECURITY_ATTRIBUTES* pipe_attributes = nullptr;
+-  if (security_attributes.Initialize()) {
+-    pipe_attributes = security_attributes.get();
+-  }
++  if (!security_attributes.Initialize()) return;
++  SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
+ 
+   std::wstring pipe_name =
+       crossdesk::GetCrossDeskSessionHelperPipeName(session_id);
+   while (stop_event == nullptr ||
+          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
+     HANDLE pipe = CreateNamedPipeW(
+-        pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
++        pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
++        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
++        1, 4096, 4096, 0,
+         pipe_attributes);
+     if (pipe == INVALID_HANDLE_VALUE) {
+       LOG_ERROR("CreateNamedPipeW failed in helper, error={}", GetLastError());
+@@ -532,7 +545,12 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
+         bytes_read > 0) {
+       std::string command(buffer, buffer + bytes_read);
+       std::string response;
+-      if (command == crossdesk::kCrossDeskSessionHelperStatusCommand) {
++      crossdesk::service_security::Peer peer;
++      if (!crossdesk::service_security::ReadClient(pipe, peer) ||
++          !crossdesk::service_security::Allow(peer.principal,
++              crossdesk::service_security::Operation::helper_status)) {
++        response = BuildErrorJson("helper_client_denied", ERROR_ACCESS_DENIED);
++      } else if (command == crossdesk::kCrossDeskSessionHelperStatusCommand) {
+         response = BuildHelperStatusResponse(helper_state);
+       } else if (command == "ping") {
+         response = "{\"ok\":true,\"reply\":\"pong\"}";
+@@ -1401,6 +1419,7 @@ void CloseSecureDesktopSharedCaptureResources(
+   }
+ 
+   if (capture_state->frame_view != nullptr) {
++    SecureZeroMemory(capture_state->frame_view, capture_state->frame_view_size);
+     UnmapViewOfFile(capture_state->frame_view);
+     capture_state->frame_view = nullptr;
+   }
+@@ -1413,6 +1432,9 @@ void CloseSecureDesktopSharedCaptureResources(
+     capture_state->frame_mapping = nullptr;
+   }
+   capture_state->sequence = 0;
++  capture_state->frame_view_size = 0;
++  capture_state->frame_mapping_name.clear();
++  capture_state->frame_event_name.clear();
+   capture_state->request = {};
+   capture_state->last_owner_refresh.store(0, std::memory_order_relaxed);
+ }
+@@ -1594,34 +1616,23 @@ std::vector<uint8_t> PrepareSecureDesktopSharedCapture(
+   }
+ 
+   IpcSecurityAttributes security_attributes;
+-  SECURITY_ATTRIBUTES* attributes = nullptr;
+-  if (security_attributes.Initialize()) {
+-    attributes = security_attributes.get();
+-  }
+-
+-  // Event GENERIC_READ/GENERIC_WRITE omit SYNCHRONIZE. The GUI only needs
+-  // to wait for frames; the SYSTEM helper retains permission to signal them.
++  if (!security_attributes.Initialize(L"D:P(A;;GA;;;SY)(A;;0x00000004;;;BA)"))
++    return BuildTextResponseBytes(BuildErrorJson("create_frame_mapping_security_failed"));
+   IpcSecurityAttributes event_security_attributes;
+-  if (!event_security_attributes.Initialize(
+-          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)")) {
+-    return BuildTextResponseBytes(
+-        BuildErrorJson("create_frame_event_security_failed", GetLastError()));
+-  }
+-
+-  const std::wstring mapping_name =
+-      crossdesk::GetCrossDeskSecureDesktopFrameMappingName(
+-          capture_state->session_id);
+-  const std::wstring event_name =
+-      crossdesk::GetCrossDeskSecureDesktopFrameReadyEventName(
+-          capture_state->session_id);
+-
++  if (!event_security_attributes.Initialize(L"D:P(A;;GA;;;SY)(A;;0x00100000;;;BA)"))
++    return BuildTextResponseBytes(BuildErrorJson("create_frame_event_security_failed"));
++  const auto mapping_name = crossdesk::service_security::PrivateFrameName(L"Mapping");
++  const auto event_name = crossdesk::service_security::PrivateFrameName(L"Ready");
++  if (mapping_name.empty() || event_name.empty())
++    return BuildTextResponseBytes(BuildErrorJson("create_frame_name_failed"));
++  SetLastError(ERROR_SUCCESS);
+   HANDLE frame_mapping =
+-      CreateFileMappingW(INVALID_HANDLE_VALUE, attributes, PAGE_READWRITE, 0,
+-                         static_cast<DWORD>(mapping_size),
+-                         mapping_name.c_str());
+-  if (frame_mapping == nullptr) {
+-    return BuildTextResponseBytes(
+-        BuildErrorJson("create_frame_mapping_failed", GetLastError()));
++      CreateFileMappingW(INVALID_HANDLE_VALUE, security_attributes.get(), PAGE_READWRITE, 0,
++                         static_cast<DWORD>(mapping_size), mapping_name.c_str());
++  if (!frame_mapping || GetLastError() == ERROR_ALREADY_EXISTS) {
++    const DWORD error = GetLastError();
++    if (frame_mapping) CloseHandle(frame_mapping);
++    return BuildTextResponseBytes(BuildErrorJson("create_frame_mapping_failed", error));
+   }
+ 
+   auto* frame_view = static_cast<uint8_t*>(
+@@ -1633,11 +1644,13 @@ std::vector<uint8_t> PrepareSecureDesktopSharedCapture(
+                                                  error));
+   }
+ 
++  SetLastError(ERROR_SUCCESS);
+   HANDLE frame_ready_event =
+       CreateEventW(event_security_attributes.get(), FALSE, FALSE,
+                    event_name.c_str());
+-  if (frame_ready_event == nullptr) {
++  if (!frame_ready_event || GetLastError() == ERROR_ALREADY_EXISTS) {
+     const DWORD error = GetLastError();
++    if (frame_ready_event) CloseHandle(frame_ready_event);
+     UnmapViewOfFile(frame_view);
+     CloseHandle(frame_mapping);
+     return BuildTextResponseBytes(
+@@ -1661,6 +1674,9 @@ std::vector<uint8_t> PrepareSecureDesktopSharedCapture(
+   capture_state->frame_mapping = frame_mapping;
+   capture_state->frame_ready_event = frame_ready_event;
+   capture_state->frame_view = frame_view;
++  capture_state->frame_view_size = mapping_size;
++  capture_state->frame_mapping_name = mapping_name;
++  capture_state->frame_event_name = event_name;
+   capture_state->sequence = 0;
+   capture_state->request = request;
+   capture_state->frame_rate.store(request.fps, std::memory_order_relaxed);
+@@ -1709,6 +1725,8 @@ std::vector<uint8_t> StartSecureDesktopSharedCapture(
+   Json json;
+   json["ok"] = true;
+   json["shared_capture"] = "started";
++  json["mapping"] = WideToUtf8(capture_state->frame_mapping_name);
++  json["event"] = WideToUtf8(capture_state->frame_event_name);
+   json["width"] = request.width;
+   json["height"] = request.height;
+   json["fps"] = request.fps;
+@@ -1718,7 +1736,15 @@ std::vector<uint8_t> StartSecureDesktopSharedCapture(
+ std::vector<uint8_t> HandleSecureInputHelperCommand(
+     const std::string& command,
+     SecureSharedCaptureState* capture_state,
+-    const std::shared_ptr<void>& owner_process, DWORD owner_pid) {
++    const crossdesk::service_security::Peer& peer) {
++  using crossdesk::service_security::Allow;
++  using crossdesk::service_security::Operation;
++  const bool capture = command == crossdesk::kCrossDeskSecureInputCaptureStopCommand ||
++      command.rfind(crossdesk::kCrossDeskSecureInputCaptureStartCommandPrefix, 0) == 0 ||
++      command.rfind(crossdesk::kCrossDeskSecureInputCaptureCommandPrefix, 0) == 0;
++  if (!Allow(peer.principal, capture ? Operation::capture : Operation::helper_input) ||
++      (capture && (!capture_state || peer.session != capture_state->session_id)))
++    return BuildTextResponseBytes(BuildErrorJson("helper_client_denied", ERROR_ACCESS_DENIED));
+   if (command.rfind(crossdesk::kSecureTextInputCommandPrefix, 0) == 0) {
+     crossdesk::SecureTextInputRequest request;
+     if (!crossdesk::ParseSecureTextInputCommand(command, request))
+@@ -1739,15 +1765,24 @@ std::vector<uint8_t> HandleSecureInputHelperCommand(
+   }
+ 
+   if (command == crossdesk::kCrossDeskSecureInputCaptureStopCommand) {
++    std::lock_guard lock(capture_state->admission);
++    if (capture_state->request.owner_pid != 0 &&
++        capture_state->request.owner_pid != peer.pid)
++      return BuildTextResponseBytes(BuildErrorJson("capture_owner_denied", ERROR_ACCESS_DENIED));
+     return StopSecureDesktopSharedCapture(capture_state);
+   }
+ 
+   SecureCaptureRequest capture_start_request;
+   if (ParseSecureInputCaptureStartCommand(command, &capture_start_request)) {
+-    if (!owner_process || WaitForSingleObject(owner_process.get(), 0) != WAIT_TIMEOUT)
++    if (!peer.process || WaitForSingleObject(peer.process.get(), 0) != WAIT_TIMEOUT)
+       return BuildTextResponseBytes(BuildErrorJson("capture_owner_unavailable"));
+-    capture_start_request.owner_process = owner_process;
+-    capture_start_request.owner_pid = owner_pid;
++    std::lock_guard lock(capture_state->admission);
++    if (capture_state->request.owner_pid != 0 &&
++        capture_state->request.owner_pid != peer.pid && capture_state->request.owner_process &&
++        WaitForSingleObject(capture_state->request.owner_process.get(), 0) == WAIT_TIMEOUT)
++      return BuildTextResponseBytes(BuildErrorJson("capture_owner_denied", ERROR_ACCESS_DENIED));
++    capture_start_request.owner_process = peer.process;
++    capture_start_request.owner_pid = peer.pid;
+     return StartSecureDesktopSharedCapture(capture_start_request,
+                                            capture_state);
+   }
+@@ -1818,6 +1853,11 @@ std::vector<uint8_t> HandleSecureInputHelperCommand(
+ 
+   SecureCaptureRequest capture_request;
+   if (ParseSecureInputCaptureCommand(command, &capture_request)) {
++    std::lock_guard lock(capture_state->admission);
++    if (capture_state->request.owner_pid && capture_state->request.owner_pid != peer.pid &&
++        capture_state->request.owner_process &&
++        WaitForSingleObject(capture_state->request.owner_process.get(), 0) == WAIT_TIMEOUT)
++      return BuildTextResponseBytes(BuildErrorJson("capture_owner_denied", ERROR_ACCESS_DENIED));
+     return CaptureSecureDesktopFrame(capture_request);
+   }
+ 
+@@ -1830,23 +1870,15 @@ void HandleSecureInputHelperPipeClient(
+   char buffer[crossdesk::kSecureInputCommandBufferBytes] = {0};
+   DWORD bytes_read = 0;
+   DWORD error = ERROR_SUCCESS;
+-  if (crossdesk::pipe_deadline_detail::Transfer(
++  crossdesk::service_security::Peer peer;
++  if (crossdesk::service_security::ReadClient(pipe, peer) &&
++      crossdesk::pipe_deadline_detail::Transfer(
+           pipe, event_handle, false, buffer, sizeof(buffer) - 1,
+           GetTickCount64() + 1000, &bytes_read, &error) &&
+       bytes_read > 0) {
+-    // Bind the producer/cursor watchdog to the Windows-identified caller,
+-    // never a PID supplied in a capture command. The process object remains
+-    // valid even after its PID is reused.
+-    ULONG owner_pid = 0;
+-    std::shared_ptr<void> owner_process;
+-    if (GetNamedPipeClientProcessId(pipe, &owner_pid)) {
+-      HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, owner_pid);
+-      if (process) owner_process = std::shared_ptr<void>(process,
+-          [](void* handle) { CloseHandle(handle); });
+-    }
+-    std::vector<uint8_t> response = HandleSecureInputHelperCommand(
+-        std::string(buffer, buffer + bytes_read), capture_state.get(),
+-        owner_process, owner_pid);
++    std::vector<uint8_t> response =
++        HandleSecureInputHelperCommand(std::string(buffer, buffer + bytes_read),
++                                       capture_state.get(), peer);
+     DWORD bytes_written = 0;
+     if (!response.empty()) {
+       if (crossdesk::pipe_deadline_detail::Transfer(
+@@ -1870,30 +1902,32 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
+   capture_state->session_id = session_id;
+ 
+   IpcSecurityAttributes security_attributes;
+-  SECURITY_ATTRIBUTES* pipe_attributes = nullptr;
+-  if (security_attributes.Initialize()) {
+-    pipe_attributes = security_attributes.get();
+-  }
++  if (!security_attributes.Initialize()) return;
++  SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
+ 
+   std::wstring pipe_name =
+       crossdesk::GetCrossDeskSecureInputHelperPipeName(session_id);
++  bool initial_listener = true;
+   while (stop_event == nullptr ||
+          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
+     HANDLE pipe = CreateNamedPipeW(
+-        pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+-        PIPE_UNLIMITED_INSTANCES,
++        pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
++            (initial_listener ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
++        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
++        16,
+         crossdesk::kCrossDeskSecureInputPipeBufferBytes, 4096, 0,
+         pipe_attributes);
+     if (pipe == INVALID_HANDLE_VALUE) {
+       LOG_ERROR("CreateNamedPipeW failed in secure input helper, error={}",
+                 GetLastError());
++      if (initial_listener) return;
+       if (stop_event != nullptr) {
+         WaitForSingleObject(stop_event, 1000);
+       }
+       continue;
+     }
+ 
++    initial_listener = false;
+     OVERLAPPED overlapped{};
+     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+     if (overlapped.hEvent == nullptr) {
+@@ -1941,6 +1975,7 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
+         .detach();
+   }
+ 
++  std::lock_guard lock(capture_state->admission);
+   capture_state->lifecycle.Shutdown();
+ }
+ 
+@@ -1955,11 +1990,14 @@ void PrintUsage() {
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
++  if (crossdesk::service_security::IsSystemProcess() &&
++      (!crossdesk::service_security::RestrictedDllSearch() ||
++       !crossdesk::service_security::LocalInstallationProtected())) return ERROR_ACCESS_DENIED;
+   const DWORD shutdown_error = crossdesk::ConfigureWindowsShutdownOrder(
+       crossdesk::WindowsShutdownRole::helper);
+   EnablePerMonitorDpiAwareness();
+ 
+-  InitializeHelperLogger();
++  if (!InitializeHelperLogger()) return ERROR_ACCESS_DENIED;
+   if (shutdown_error != ERROR_SUCCESS) {
+     LOG_WARN("Could not configure Windows helper shutdown order, error={}",
+              shutdown_error);
+@@ -2026,6 +2064,15 @@ int main(int argc, char* argv[]) {
+   }
+ 
+   if (run_secure_input_helper) {
++    if (!crossdesk::service_security::LocalInstallationProtected() ||
++        !crossdesk::service_security::IsSystemProcess() ||
++        !crossdesk::service_security::RestrictedDllSearch() ||
++        !stop_event || service_lifetime_name.empty() ||
++        expected_session_id == 0xFFFFFFFF || expected_session_id != current_session_id ||
++        current_session_id != WTSGetActiveConsoleSessionId()) {
++      if (stop_event) CloseHandle(stop_event);
++      return ERROR_ACCESS_DENIED;
++    }
+     LOG_INFO(
+         "Secure input helper starting: pid={}, current_session_id={}, "
+         "expected_session_id={}",
+@@ -2047,6 +2094,13 @@ int main(int argc, char* argv[]) {
+     return 0;
+   }
+ 
++  if (!crossdesk::service_security::LocalInstallationProtected() ||
++      !crossdesk::service_security::RestrictedDllSearch() ||
++      !stop_event || service_lifetime_name.empty() ||
++      expected_session_id == 0xFFFFFFFF || expected_session_id != current_session_id) {
++    if (stop_event) CloseHandle(stop_event);
++    return ERROR_ACCESS_DENIED;
++  }
+   LOG_INFO(
+       "Session helper starting: pid={}, current_session_id={}, "
+       "expected_session_id={}",
+diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
+index d860a02e..ce875d4b 100644
+--- a/apps/desktop/xmake/targets.lua
++++ b/apps/desktop/xmake/targets.lua
+@@ -948,7 +948,7 @@ function setup_targets()
+             add_packages("libyuv", "nlohmann_json")
+             add_deps("rd_log", "path_manager", "windows_hdr_capture")
+             add_deps("windows_virtual_display")
+-            add_links("Advapi32", "User32", "Wtsapi32", "Gdi32", "d3d11", "dxgi", "RuntimeObject")
++            add_links("Advapi32", "User32", "Wtsapi32", "Gdi32", "d3d11", "dxgi", "RuntimeObject", "Ole32")
+             add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")
+             add_files("apps/desktop/resources/windows/crossdesk_session_helper.rc",
+                 {defines = windows_resource_defines})

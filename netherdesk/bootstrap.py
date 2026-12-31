@@ -13,7 +13,7 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False):
     if wan_experiment and wan_office:
         raise ValueError("choose one independent sender experiment")
     # Never update or remove an existing checkout. A failed run is inspectable.
@@ -84,6 +84,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
     patch = HERE/"first-run.patch"
     git(dest, "apply", "--check", patch)
     git(dest, "apply", "--index", patch)
+    if service_hardening:
+        git(dest, "apply", "--check", HERE/"service-hardening.patch")
+        git(dest, "apply", "--index", HERE/"service-hardening.patch")
     shutil.copy2(HERE.parent/"README.md", dest/"README.md")
     # Copy only tracked overlay files, not local test outputs, secrets or untracked additions.
     paths = git(HERE.parent, "ls-files", "-z", "--", "netherdesk", capture=True).split("\0")
@@ -108,8 +111,9 @@ def main():
     parser.add_argument("--workstation-controls", action="store_true", help="apply compact controls, manual clipboard default and three-state presence on top of keyboard experiment")
     parser.add_argument("--keyboard-redirection", action="store_true", help="apply generalized scoped keyboard redirection on top of the workstation controls")
     parser.add_argument("--wan-office", action="store_true", help="apply the opt-in TURN desktop office ceilings, queue guard, and local timing trace")
+    parser.add_argument("--service-hardening", action="store_true", help="apply defensive Windows service authorization and protected deployment checks")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0

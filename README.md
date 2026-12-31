@@ -64,3 +64,9 @@ NetherDesk 改动适用 [GPL-3.0-only](LICENSE)；可独立复用的 `wan_admiss
 ## WAN 办公发送端实验
 
 见 [WAN_OFFICE.md](netherdesk/WAN_OFFICE.md)；默认原行为，原 Android 键盘接管 APK 可继续使用。
+
+### Windows service security development experiment
+
+See [service security, deployment restrictions and test boundaries](netherdesk/SERVICE_SECURITY.md).
+Source materialization: `python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening`.
+This separate branch is not a signed or independently antivirus-cleared release.
