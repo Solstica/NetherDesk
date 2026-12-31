@@ -70,3 +70,9 @@ NetherDesk 改动适用 [GPL-3.0-only](LICENSE)；可独立复用的 `wan_admiss
 See [service security, deployment restrictions and test boundaries](netherdesk/SERVICE_SECURITY.md).
 Source materialization: `python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening`.
 This separate branch is not a signed or independently antivirus-cleared release.
+
+### Extremely weak relay office experiment
+
+See [low-bandwidth office notes](netherdesk/LOW_BANDWIDTH.md) for the independent,
+opt-in spatial fallback, recovery guards and test limitations. Build source with
+`python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office`.

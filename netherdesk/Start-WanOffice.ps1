@@ -1,7 +1,7 @@
 # Only launch the extracted NetherDesk Windows portable binary. Do not install
 # services, change firewall rules, change config, or set global environment.
 param(
-  [ValidateSet("Baseline", "Office", "Queue")][string]$Mode = "Office",
+  [ValidateSet("Baseline", "Office", "Queue", "WeakLink")][string]$Mode = "Office",
   [ValidateRange(1000,20000)][int]$CapKbps = 8000,
   [switch]$TightQueue,
   [switch]$TraceEndpoint
@@ -17,10 +17,11 @@ $start.FileName = $exe
 $start.WorkingDirectory = $PSScriptRoot
 $start.UseShellExecute = $false
 foreach ($key in @('NETHERDESK_OFFICE_RELAY_KBPS','NETHERDESK_OFFICE_RELAY_QUEUE',
-                   'NETHERDESK_OFFICE_TRACE','NETHERDESK_OFFICE_ENDPOINT','NETHERDESK_WAN_QUEUE')) {
+                   'NETHERDESK_OFFICE_TRACE','NETHERDESK_OFFICE_ENDPOINT','NETHERDESK_WAN_QUEUE','NETHERDESK_LOW_BW_OFFICE')) {
   $start.EnvironmentVariables.Remove($key)
 }
 $start.EnvironmentVariables['NETHERDESK_OFFICE_TRACE'] = '1'
+if ($Mode -eq 'WeakLink') { $start.EnvironmentVariables['NETHERDESK_LOW_BW_OFFICE'] = '1' }
 if ($Mode -eq 'Office') { $start.EnvironmentVariables['NETHERDESK_OFFICE_RELAY_KBPS'] = [string]$CapKbps }
 if ($Mode -eq 'Queue' -or ($Mode -eq 'Office' -and $TightQueue)) {
   $start.EnvironmentVariables['NETHERDESK_OFFICE_RELAY_QUEUE'] = '1'

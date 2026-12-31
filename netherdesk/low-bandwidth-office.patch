@@ -1,0 +1,192 @@
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index e034b13..83fb363 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -1266,7 +1266,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+           if (context->video_settings_generation == settings_generation &&
+               context->source_width == source_width &&
+               context->source_height == source_height &&
+-              (AdaptsDesktopResolution(self->media_config_) || context->startup.pending) &&
++              (AdaptsDesktopResolution(self->media_config_) || context->startup.pending ||
++               context->low_bandwidth_guard.Active()) &&
+               context->FittedTarget(self->resolution_adapter_->GetMaxPixelsForQuality()) ==
+                   target_resolution) {
+             const auto previous = context->last_keyframe_resolution.value_or(
+@@ -1345,7 +1346,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+         // Retain the already scaled input, never a separate full-size copy.
+         // Only matching delta output below can authorize a repeat.
+         if (detail_candidate && capture_serial == context->capture_serial &&
+-            self->media_transport_ready_.load() && input_time_ms < capture_ms + 100 &&
++            self->media_transport_ready_.load() && !context->low_bandwidth_guard.Active() &&
++            input_time_ms < capture_ms + 100 &&
+             !source_changed && !force_i_frame && !context->awaiting_keyframe &&
+             !context->startup.pending && !context->resolution_upgrade_probe_active &&
+             context->codec->SupportsDetailRepeat()) {
+@@ -2053,7 +2055,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
+ 
+   // Resolution priority adapts temporal load through the frame dropper before
+   // encoding. Keep its spatial detail while the network budget recovers.
+-  if (maintain_resolution || context->startup.pixel_limit) {
++  if (maintain_resolution || context->startup.pixel_limit ||
++      context->low_bandwidth_guard.Active()) {
+     return;
+   }
+ 
+@@ -2693,7 +2696,7 @@ int IceTransportController::OnVideoEncoded(
+                  encoded_frame.Size(), startup.retries,
+                  startup_rtt_ms_.load(), startup.settle_until_ms - now_ms, rtp_timestamp);
+       }
+-      if (AdaptsDesktopResolution(media_config_)) {
++      if (AdaptsDesktopResolution(media_config_) || context->low_bandwidth_guard.Active()) {
+         context->last_keyframe_resolution.emplace(
+             encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight());
+         if (context->resolution_upgrade_probe_active) {
+@@ -4374,8 +4377,14 @@ void IceTransportController::PostUpdates(
+ 
+           const int64_t now_ms = clock_->CurrentTimeMs();
+           context->resolution_upgrade_network_blocked =
+-              allow_spatial_downgrade && is_screen_content &&
+-              static_content_network_critical;
++              context->low_bandwidth_guard.Active() ||
++              (allow_spatial_downgrade && is_screen_content &&
++               static_content_network_critical);
++          if (context->low_bandwidth_guard.Active()) {
++            // Guard owns the temporary spatial ceiling irrespective of user
++            // preference. Leave the original target intact for recovery.
++            continue;
++          }
+           // An on-demand desktop can be idle even between ALR estimates.
+           // Require recent small delta frames as well as sparse captures: a
+           // backlogged encoder or a slowly updating video is not a still page.
+@@ -4928,6 +4937,46 @@ void IceTransportController::UpdateFecProtection() {
+       }
+       config.version = version;
+       c->fec_protection = config;
++      const auto feedback_age = network.feedback.last_feedback_ms < 0 ? -1
++          : now_ms - network.feedback.last_feedback_ms;
++      const bool fresh_feedback = network.feedback.samples > 0 &&
++          feedback_age >= 0 && feedback_age <= 1200;
++      const double gcc_loss = video_network_estimate_
++          ? video_network_estimate_->loss_rate_ratio : -1.0;
++      const double observed_loss = gcc_loss >= 0.0 && fresh_feedback
++          ? std::max(gcc_loss, network.feedback.loss_rate()) : -1.0;
++      const auto previous_size = c->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
++      const int previous_cap = c->low_bandwidth_guard.PixelLimit();
++      if (c->low_bandwidth_guard.Observe({
++            now_ms, netherdesk::LowBandwidthOfficeEnabled(),
++            media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent,
++            active, fresh_feedback, relay_state, target_bitrate_,
++            config.media_bitrate_bps, rtt_ms, queue_ms, observed_loss})) {
++        const auto new_size = c->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
++        c->detail_refresh.reset();
++        c->freeze_resolution = false;
++        c->static_content_candidate_initialized = false;
++        c->resolution_upgrade_network_blocked = c->low_bandwidth_guard.Active();
++        c->ClearResolutionUpgradeProbe();
++        c->ResetPendingBandwidthMapping();
++        if (new_size != previous_size) {
++          c->ResetEncodedFrameRateTracking();
++          c->ResetEncoderQualityTracking();
++          c->ResetEncodeQueueDelayTracking();
++          c->last_resolution_change_ms = now_ms;
++          c->post_upgrade_protection_until_ms = 0;
++          // The next fresh capture reconfigures and starts a new sync point.
++          // Never flush the current bitstream, drop reference frames, or throw
++          // away receiver requests. Old in-flight work drains normally.
++          if (!item.first.empty()) FullIntraRequest(item.first);
++        }
++        LOG_INFO("NetherDesk weak-link transition: relay={} media_bps={} "
++                 "transport_bps={} loss_pct={} feedback_age_ms={} "
++                 "old_cap_pixels={} cap_pixels={} target={}x{}",
++                 relay_state, config.media_bitrate_bps, target_bitrate_,
++                 observed_loss * 100.0, feedback_age, previous_cap,
++                 c->low_bandwidth_guard.PixelLimit(), new_size.first, new_size.second);
++      }
+       if (log && active) {
+         const auto auxiliary = fec_feedback_snapshots_.find(rtx);
+         const int64_t sent_repairs =
+@@ -4982,7 +5031,11 @@ void IceTransportController::UpdateFecProtection() {
+                    "send_key_total_ms={} send_key_max_ms={} "
+                    "queue_now_ms={} queue_rejected={} rejected_queue_max_ms={} "
+                    "rejected_oldest_max_ms={} cadence_skipped={} rate_skipped={} "
+-                   "locally_discarded={} tracking_expired={} tracking_pending={}",
++                   "locally_discarded={} tracking_expired={} tracking_pending={} "
++                   "weak_cap_pixels={} fitted={}x{} media_feedback_samples={} "
++                   "media_feedback_loss_pct={} media_feedback_age_ms={} "
++                   "keyframe_bytes={} max_keyframe_bytes_1s={} "
++                   "bwe_in_alr={} overuse={} congested={} cwnd_reduce_ratio={}",
+                    snapshot.interval_ms, relay_state, office_limit, target_bitrate_,
+                    video_budget, config.media_bitrate_bps, config.fec_bitrate_bps,
+                    config.rtx_bitrate_bps, c->video_rate_control.encoded_bitrate_bps(now_ms),
+@@ -4997,7 +5050,15 @@ void IceTransportController::UpdateFecProtection() {
+                    queue_ms, snapshot.rejected, snapshot.expected_queue_max_ms,
+                    snapshot.oldest_wait_max_ms, snapshot.cadence_skipped,
+                    snapshot.rate_skipped, snapshot.discarded, snapshot.expired,
+-                   snapshot.pending);
++                   snapshot.pending, c->low_bandwidth_guard.PixelLimit(),
++                   c->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality()).first,
++                   c->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality()).second,
++                   network.feedback.samples,
++                   fresh_feedback ? network.feedback.loss_rate() * 100.0 : -1.0,
++                   feedback_age, c->video_rate_control.last_keyframe_bytes(),
++                   c->video_rate_control.max_keyframe_bytes(now_ms),
++                   video_network_estimate_ && video_network_estimate_->in_alr,
++                   overuse, is_congested_.load(), cwnd_reduce_ratio_);
+         }
+         for (size_t kind = 0; kind < snapshot.frames.size(); ++kind) {
+           const auto& timing = snapshot.frames[kind];
+@@ -5170,17 +5231,20 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
+           delta_fps = std::min(delta_fps, VideoAdaptationPolicy::kBalancedFrameRate);
+       }
+       context->affordable_delta_fps = delta_fps;
+-      context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
+-          media_bps, context->source_width, context->source_height,
+-          context->admission_frame_rate.value_or(0), delta_fps);
+-      // Fixed-resolution streams keep their normal target throughout startup.
+-      // Use the actual temporary size for rate updates as well as codec init.
+       int width = context->target_width.value_or(context->source_width);
+       int height = context->target_height.value_or(context->source_height);
+-      if (context->startup.pixel_limit) {
++      const bool weak = context->low_bandwidth_guard.Active();
++      // Fixed-resolution streams retain their requested target. Apply rate
++      // decisions to the temporary fitted size only while a cap is effective.
++      if (context->startup.pixel_limit || weak) {
+         std::tie(width, height) =
+             context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
+       }
++      context->admission_frame_rate = context->low_bandwidth_guard.LimitFps(
++          resolution_adapter_->FrameRateForBudget(
++              media_bps, weak ? width : context->source_width,
++              weak ? height : context->source_height,
++              context->admission_frame_rate.value_or(0), delta_fps));
+       const int ceiling = resolution_adapter_->MaxMediaBitrate(width, height);
+       const int per_video_bitrate = context->video_rate_control.SetRates(
+           std::min(media_bps, ceiling),
+diff --git a/src/transport/ice_transport_controller.h b/src/transport/ice_transport_controller.h
+index 8a11cb5..8a241b5 100644
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -33,6 +33,7 @@
+ #include "data_channel_receive.h"
+ #include "data_channel_send.h"
+ #include "desktop_startup.h"
++#include "netherdesk_low_bandwidth_guard.h"
+ #include "encoder_input_timing.h"
+ #include "ice_agent.h"
+ #include "media_channel.h"
+@@ -341,6 +342,7 @@ class IceTransportController
+     FecProtectionConfig fec_protection;
+     int64_t fec_last_active_ms = -1;
+     DesktopStartup startup;
++    netherdesk::LowBandwidthOfficeGuard low_bandwidth_guard;
+     // Late encoder output may still reference a rejected frame.
+     bool awaiting_keyframe = false;
+     int64_t oversized_frame_retry_after_ms = 0;
+@@ -517,6 +519,7 @@ class IceTransportController
+     std::pair<int, int> FittedTarget(int max_pixels) const {
+       if (startup.pixel_limit)
+         max_pixels = std::min(max_pixels, startup.pixel_limit);
++      max_pixels = low_bandwidth_guard.LimitPixels(max_pixels);
+       auto size = FitVideoResolution(source_width, source_height,
+                                      target_width.value_or(source_width),
+                                      target_height.value_or(source_height), {}, max_pixels);
