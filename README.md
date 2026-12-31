@@ -76,3 +76,7 @@ This separate branch is not a signed or independently antivirus-cleared release.
 See [low-bandwidth office notes](netherdesk/LOW_BANDWIDTH.md) for the independent,
 opt-in spatial fallback, recovery guards and test limitations. Build source with
 `python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office`.
+
+### Production GCC feedback replay laboratory
+
+This independent source-only branch isolates estimator/padding/weak-link behavior with a [synthetic feedback laboratory](netherdesk/GCC_FEEDBACK_LAB.md). It does not modify the shipping bitrate policy or claim live network performance.

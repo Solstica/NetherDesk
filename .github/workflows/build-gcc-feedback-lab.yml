@@ -1,0 +1,25 @@
+name: NetherDesk pinned GCC packet-feedback lab
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/gcc-feedback-lab]
+    paths:
+      - '.github/workflows/build-gcc-feedback-lab.yml'
+      - 'netherdesk/gcc-lab/**'
+      - 'netherdesk/GCC_FEEDBACK_LAB.md'
+permissions:
+  contents: read
+jobs:
+  real-controller-synthetic-feedback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Materialize pinned production source
+        run: python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office
+      - name: Build actual production estimator and prober units
+        run: python netherdesk/gcc-lab/build_lab.py source/deps/submodules/minirtc
+      - name: Run matched synthetic control matrix
+        run: python netherdesk/gcc-lab/run_lab.py --quick
