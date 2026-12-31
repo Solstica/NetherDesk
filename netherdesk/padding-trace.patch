@@ -1,0 +1,453 @@
+--- /dev/null
++++ b/src/common/netherdesk_padding_trace.h
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++
++namespace netherdesk {
++inline bool PaddingTraceEnabled() {
++  static const bool enabled = [] {
++    const auto* value = std::getenv("NETHERDESK_OFFICE_TRACE");
++    return value && std::strcmp(value, "1") == 0;
++  }();
++  return enabled;
++}
++enum class PaddingKind : uint8_t { Ordinary, Probe, Keepalive, None };
++inline constexpr size_t PaddingIndex(PaddingKind kind) {
++  return static_cast<size_t>(kind);
++}
++inline constexpr size_t kPaddingKinds = PaddingIndex(PaddingKind::None);
++enum class PaddingPacerBlock : uint8_t {
++  Queue, Congestion, Debt, ScheduleQueue, ScheduleCongestion,
++  SchedulePaused, ScheduleProbe, ScheduleBeforeMedia, ScheduleAudio, Count
++};
++enum class PaddingGeneratorBlock : uint8_t {
++  Shutdown, VideoPaused, NoCallback, ProbeHold, NoLocalVideo, Empty, Count
++};
++struct PaddingFlow {
++  uint64_t requested_payload_bytes=0, generated_rtp_bytes=0, generated_packets=0;
++  uint64_t submitted_rtp_bytes=0, submitted_packets=0, rejected_packets=0;
++};
++struct PaddingPacerSnapshot {
++  uint64_t planned_bps=0;
++  std::array<PaddingFlow,kPaddingKinds> flow{};
++  std::array<uint64_t,static_cast<size_t>(PaddingPacerBlock::Count)> blocked{};
++};
++// Cumulative atomics only, no IDs or payload, no scheduling or policy change.
++class PaddingPacerTrace {
++ public:
++  PaddingPacerTrace() { for(auto& n:blocked_)n.store(0,std::memory_order_relaxed); }
++  void Rate(uint64_t bps) {
++    if (PaddingTraceEnabled()) rate_.store(bps,std::memory_order_relaxed);
++  }
++  template<class Packets> void Generated(PaddingKind kind,uint64_t request,
++                                         const Packets& packets) {
++    if (!PaddingTraceEnabled()) return;
++    auto& f=flow_[PaddingIndex(kind)];
++    f.request.fetch_add(request,std::memory_order_relaxed);
++    uint64_t bytes=0;
++    for(const auto& p:packets) bytes+=p->size();
++    f.generated.fetch_add(bytes,std::memory_order_relaxed);
++    f.generated_packets.fetch_add(packets.size(),std::memory_order_relaxed);
++  }
++  void Submission(PaddingKind kind,uint64_t bytes,bool success) {
++    if (!PaddingTraceEnabled() || kind==PaddingKind::None) return;
++    auto& f=flow_[PaddingIndex(kind)];
++    if(success) {
++      f.submitted.fetch_add(bytes,std::memory_order_relaxed);
++      f.submitted_packets.fetch_add(1,std::memory_order_relaxed);
++    } else f.rejected.fetch_add(1,std::memory_order_relaxed);
++  }
++  void Block(PaddingPacerBlock b) {
++    if (PaddingTraceEnabled())
++      blocked_[static_cast<size_t>(b)].fetch_add(1,std::memory_order_relaxed);
++  }
++  PaddingPacerSnapshot Snapshot() const {
++    PaddingPacerSnapshot s;
++    const auto load=[](const auto& n){return n.load(std::memory_order_relaxed);};
++    s.planned_bps=load(rate_);
++    for(size_t i=0;i<kPaddingKinds;++i){
++      const auto& f=flow_[i];
++      s.flow[i]={load(f.request),load(f.generated),load(f.generated_packets),
++                 load(f.submitted),load(f.submitted_packets),load(f.rejected)};
++    }
++    for(size_t i=0;i<s.blocked.size();++i)s.blocked[i]=load(blocked_[i]);
++    return s;
++  }
++ private:
++  struct AtomicFlow {
++    std::atomic<uint64_t> request{0},generated{0},generated_packets{0},
++       submitted{0},submitted_packets{0},rejected{0};
++  };
++  std::atomic<uint64_t> rate_{0};
++  std::array<AtomicFlow,kPaddingKinds> flow_{};
++  std::array<std::atomic<uint64_t>,static_cast<size_t>(PaddingPacerBlock::Count)> blocked_{};
++};
++struct PaddingGeneratorSnapshot {
++  std::array<uint64_t,static_cast<size_t>(PaddingGeneratorBlock::Count)> blocked{};
++  uint64_t hold_requests=0,hold_extended_ms=0;
++};
++class PaddingGeneratorTrace {
++ public:
++  PaddingGeneratorTrace() { for(auto& n:blocked_)n.store(0,std::memory_order_relaxed); }
++  void Block(PaddingGeneratorBlock reason) {
++    if(PaddingTraceEnabled())
++      blocked_[static_cast<size_t>(reason)].fetch_add(1,std::memory_order_relaxed);
++  }
++  void Hold(uint64_t added_ms) {
++    if(!PaddingTraceEnabled())return;
++    holds_.fetch_add(1,std::memory_order_relaxed);
++    hold_ms_.fetch_add(added_ms,std::memory_order_relaxed);
++  }
++  PaddingGeneratorSnapshot Snapshot() const {
++    PaddingGeneratorSnapshot s;
++    for(size_t i=0;i<s.blocked.size();++i)s.blocked[i]=blocked_[i].load(std::memory_order_relaxed);
++    s.hold_requests=holds_.load(std::memory_order_relaxed);
++    s.hold_extended_ms=hold_ms_.load(std::memory_order_relaxed);
++    return s;
++  }
++ private:
++  std::array<std::atomic<uint64_t>,static_cast<size_t>(PaddingGeneratorBlock::Count)> blocked_{};
++  std::atomic<uint64_t> holds_{0},hold_ms_{0};
++};
++struct PaddingAckFlow {uint64_t packets=0,feedback_bytes=0;};
++using PaddingAckSnapshot=std::array<PaddingAckFlow,kPaddingKinds>;
++} // namespace netherdesk
+--- a/src/qos/pacing_controller.h
++++ b/src/qos/pacing_controller.h
+@@ -28,6 +28,7 @@
+ #include "api/units/time_delta.h"
+ #include "api/units/timestamp.h"
+ #include "bitrate_prober.h"
++#include "netherdesk_padding_trace.h"
+ #include "prioritized_packet_queue.h"
+ #include "rtp_packet_to_send.h"
+ #include "rtp_rtcp_defines.h"
+@@ -148,6 +149,9 @@
+   // Sets the pacing rates. Must be called once before packets can be sent.
+   void SetPacingRates(DataRate pacing_rate, DataRate padding_rate);
+   void ResetPacingDebt();
++  netherdesk::PaddingPacerSnapshot GetPaddingTrace() const {
++    return padding_trace_.Snapshot();
++  }
+   DataRate pacing_rate() const { return adjusted_media_rate_; }
+ 
+   // Currently audio traffic is not accounted by pacer and passed through.
+@@ -238,6 +242,7 @@
+   void UpdatePaddingBudgetWithSentData(DataSize size);
+   void ClearProbingSendFailure(const char* trigger);
+ 
++  mutable netherdesk::PaddingPacerTrace padding_trace_;
+   DataSize PaddingToAdd(DataSize recommended_probe_size,
+                         DataSize data_sent) const;
+ 
+--- a/src/qos/pacing_controller.cc
++++ b/src/qos/pacing_controller.cc
+@@ -213,6 +213,7 @@
+   }
+   pacing_rate_ = pacing_rate;
+   padding_rate_ = padding_rate;
++  padding_trace_.Rate(padding_rate_.bps_or(0));
+   MaybeUpdateMediaRateDueToLongQueue(now);
+   // The byte limit at the previous rate can represent seconds at this one.
+   media_debt_ = std::min(media_debt_, adjusted_media_rate_ * kMaxDebtInTime);
+@@ -361,6 +362,7 @@
+ 
+ Timestamp PacingController::NextSendTime() const {
+   const Timestamp now = CurrentTime();
++  const bool min_padding = padding_rate_ > DataRate::Zero();
+   const Timestamp cluster_expiration = prober_.NextClusterExpiration();
+   const auto apply_cluster_expiration =
+       [cluster_expiration](Timestamp send_time) {
+@@ -370,6 +372,7 @@
+   Timestamp next_send_time = Timestamp::PlusInfinity();
+ 
+   if (paused_) {
++    if (min_padding) padding_trace_.Block(netherdesk::PaddingPacerBlock::SchedulePaused);
+     return apply_cluster_expiration(last_send_time_ + kPausedProcessInterval);
+   }
+ 
+@@ -377,6 +380,7 @@
+   if (prober_.is_probing() && !probing_send_failure_) {
+     Timestamp probe_time = prober_.NextProbeTime(now);
+     if (!probe_time.IsPlusInfinity()) {
++      if (min_padding) padding_trace_.Block(netherdesk::PaddingPacerBlock::ScheduleProbe);
+       return apply_cluster_expiration(probe_time.IsMinusInfinity() ? now
+                                                                    : probe_time);
+     }
+@@ -386,16 +390,21 @@
+   // is the time at which it was enqueued.
+   Timestamp unpaced_send_time = NextUnpacedSendTime();
+   if (unpaced_send_time.IsFinite()) {
++    if (min_padding) padding_trace_.Block(netherdesk::PaddingPacerBlock::ScheduleAudio);
+     return apply_cluster_expiration(unpaced_send_time);
+   }
+ 
+   if (congested_ || !seen_first_packet_) {
++    if (min_padding) padding_trace_.Block(congested_
++        ? netherdesk::PaddingPacerBlock::ScheduleCongestion
++        : netherdesk::PaddingPacerBlock::ScheduleBeforeMedia);
+     // We need to at least send keep-alive packets with some interval.
+     return apply_cluster_expiration(last_send_time_ +
+                                     kCongestedPacketInterval);
+   }
+ 
+   if (adjusted_media_rate_ > DataRate::Zero() && !packet_queue_.Empty()) {
++    if (min_padding) padding_trace_.Block(netherdesk::PaddingPacerBlock::ScheduleQueue);
+     // If packets are allowed to be sent in a burst, the
+     // debt is allowed to grow up to one packet more than what can be sent
+     // during 'send_burst_period_'.
+@@ -452,13 +461,16 @@
+     if (seen_first_packet_) {
+       std::vector<std::unique_ptr<RtpPacketToSend>> keepalive_packets =
+           packet_sender_->GeneratePadding(DataSize::Bytes(1));
++      padding_trace_.Generated(netherdesk::PaddingKind::Keepalive,1,keepalive_packets);
+       for (auto& packet : keepalive_packets) {
+         packet->set_is_keepalive(true);
+         const auto size =
+             DataSize::Bytes(packet->payload_size() + packet->padding_size());
+-        if (packet_sender_->SendPacket(std::move(packet), PacedPacketInfo()) !=
+-            PacketSender::SendResult::kSent)
+-          break;
++        const auto rtp_bytes = packet->size();
++        const auto result = packet_sender_->SendPacket(std::move(packet), PacedPacketInfo());
++        padding_trace_.Submission(netherdesk::PaddingKind::Keepalive, rtp_bytes,
++                                  result == PacketSender::SendResult::kSent);
++        if (result != PacketSender::SendResult::kSent) break;
+         keepalive_data_sent += size;
+         for (auto& packet : packet_sender_->FetchFec()) {
+           EnqueuePacket(std::move(packet));
+@@ -532,6 +544,9 @@
+       if (padding_to_add > DataSize::Zero()) {
+         std::vector<std::unique_ptr<RtpPacketToSend>> padding_packets =
+             packet_sender_->GeneratePadding(padding_to_add);
++        padding_trace_.Generated(is_probing ? netherdesk::PaddingKind::Probe
++                                           : netherdesk::PaddingKind::Ordinary,
++                                 padding_to_add.bytes(), padding_packets);
+         if (!padding_packets.empty()) {
+           padding_packets_generated += padding_packets.size();
+           for (auto& packet : padding_packets) {
+@@ -560,8 +575,15 @@
+                        transport_overhead_per_packet_;
+       }
+ 
++      const auto padding_kind = packet_type == RtpPacketMediaType::kPadding
++          ? (pacing_info.probe_cluster_id != PacedPacketInfo::kNotAProbe
++                ? netherdesk::PaddingKind::Probe : netherdesk::PaddingKind::Ordinary)
++          : netherdesk::PaddingKind::None;
++      const auto rtp_bytes = rtp_packet->size();
+       const auto result =
+           packet_sender_->SendPacket(std::move(rtp_packet), pacing_info);
++      padding_trace_.Submission(padding_kind, rtp_bytes,
++                                result == PacketSender::SendResult::kSent);
+       if (result != PacketSender::SendResult::kSent) {
+         // A rejected repair uses no airtime and contributes no probe bytes.
+         // Stop on socket errors or rejected synthetic padding, otherwise a
+@@ -663,12 +685,16 @@
+ 
+ DataSize PacingController::PaddingToAdd(DataSize recommended_probe_size,
+                                         DataSize data_sent) const {
++  const bool ordinary = recommended_probe_size.IsZero() &&
++                        padding_rate_ > DataRate::Zero();
+   if (!packet_queue_.Empty()) {
++    if (ordinary) padding_trace_.Block(netherdesk::PaddingPacerBlock::Queue);
+     // Actual payload available, no need to add padding.
+     return DataSize::Zero();
+   }
+ 
+   if (congested_) {
++    if (ordinary) padding_trace_.Block(netherdesk::PaddingPacerBlock::Congestion);
+     // Don't add padding if congested, even if requested for probing.
+     return DataSize::Zero();
+   }
+@@ -683,6 +709,7 @@
+   if (padding_rate_ > DataRate::Zero() && padding_debt_ == DataSize::Zero()) {
+     return kTargetPaddingDuration * padding_rate_;
+   }
++  if (ordinary) padding_trace_.Block(netherdesk::PaddingPacerBlock::Debt);
+   return DataSize::Zero();
+ }
+ 
+@@ -700,6 +727,7 @@
+   // more reliable start window for the rate estimation.
+   if (is_probe && pacing_info.probe_cluster_bytes_sent == 0) {
+     auto padding = packet_sender_->GeneratePadding(DataSize::Bytes(1));
++    padding_trace_.Generated(netherdesk::PaddingKind::Probe,1,padding);
+     // If no RTP modules sending media are registered, we may not get a
+     // padding packet back.
+     if (!padding.empty()) {
+--- a/src/transport/paced_sender/paced_sender.h
++++ b/src/transport/paced_sender/paced_sender.h
+@@ -103,6 +103,12 @@
+   };
+   // Cumulative diagnostics. total is the sum of this snapshot's categories.
+   RtxDropStats GetRtxDropStats() const;
++  netherdesk::PaddingPacerSnapshot GetPaddingPacerTrace() const {
++    return pacing_controller_.GetPaddingTrace();
++  }
++  netherdesk::PaddingGeneratorSnapshot GetPaddingGeneratorTrace() const {
++    return padding_generator_trace_.Snapshot();
++  }
+   // Cumulative admissions deferred while waiting for RTX credit.
+   uint64_t RtxDeferredPackets() const { return rtx_deferred_.load(); }
+ 
+@@ -323,6 +329,7 @@
+  private:
+   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
+   webrtc::PacingController pacing_controller_;
++  netherdesk::PaddingGeneratorTrace padding_generator_trace_;
+   std::function<bool(std::unique_ptr<webrtc::RtpPacketToSend>,
+                      const webrtc::PacedPacketInfo&)>
+       on_sent_packet_func_ = nullptr;
+--- a/src/transport/paced_sender/paced_sender.cpp
++++ b/src/transport/paced_sender/paced_sender.cpp
+@@ -388,14 +388,21 @@
+ std::vector<std::unique_ptr<webrtc::RtpPacketToSend>>
+ PacedSender::GeneratePadding(webrtc::DataSize size) {
+   std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> to_send_rtp_packets;
+-  if (is_shutdown_.load() || video_send_paused_ || !generat_padding_func_ ||
+-      clock_->CurrentTime() < probe_pause_until_ ||
+-      (disable_receiver_padding_probing_ && !has_local_video_)) {
++  using Block = netherdesk::PaddingGeneratorBlock;
++  const auto blocked = is_shutdown_.load() ? std::optional<Block>(Block::Shutdown)
++      : video_send_paused_ ? std::optional<Block>(Block::VideoPaused)
++      : !generat_padding_func_ ? std::optional<Block>(Block::NoCallback)
++      : clock_->CurrentTime() < probe_pause_until_ ? std::optional<Block>(Block::ProbeHold)
++      : disable_receiver_padding_probing_ && !has_local_video_
++          ? std::optional<Block>(Block::NoLocalVideo) : std::nullopt;
++  if (blocked) {
++    padding_generator_trace_.Block(*blocked);
+     return to_send_rtp_packets;
+   }
+   const webrtc::Timestamp padding_time = clock_->CurrentTime();
+   std::vector<std::unique_ptr<RtpPacket>> rtp_packets =
+       generat_padding_func_(size.bytes(), padding_time.us());
++  if (rtp_packets.empty()) padding_generator_trace_.Block(Block::Empty);
+   for (auto &packet : rtp_packets) {
+     std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet_to_send(
+         static_cast<webrtc::RtpPacketToSend *>(packet.release()));
+@@ -524,6 +531,10 @@
+ 
+ void PacedSender::PauseProbingUntil(webrtc::Timestamp until) {
+   RunOrPost([this, until] {
++    if (netherdesk::PaddingTraceEnabled()) {
++      const auto previous = std::max(clock_->CurrentTime(), probe_pause_until_);
++      padding_generator_trace_.Hold(until > previous ? (until - previous).ms_or(0) : 0);
++    }
+     probe_pause_until_ = std::max(probe_pause_until_, until);
+     pacing_controller_.AbortProbing("probe_hold");
+     MaybeScheduleProcessPackets();
+--- a/src/qos/transport_feedback_adapter.h
++++ b/src/qos/transport_feedback_adapter.h
+@@ -28,6 +28,7 @@
+ #include "rtc_base/numerics/sequence_number_unwrapper.h"
+ #include "rtp_packet_to_send.h"
+ #include "fec_adaptation_controller.h"
++#include "netherdesk_padding_trace.h"
+ 
+ namespace minirtc {
+ namespace webrtc {
+@@ -47,6 +48,7 @@
+ 
+   bool in_flight = false;
+   bool reported_lost = false;
++  netherdesk::PaddingKind padding_kind = netherdesk::PaddingKind::None;
+   std::optional<int64_t> video_transport_sequence;
+   uint32_t ssrc = 0;
+   uint16_t rtp_sequence_number = 0;
+@@ -104,6 +106,8 @@
+     return fec_feedback_.Snapshot(now_ms, rtt_ms);
+   }
+   void ResetFecFeedback() { fec_feedback_.Reset(); }
++  // Caller must hold the existing feedback-adapter lock, just like FecFeedback.
++  netherdesk::PaddingAckSnapshot GetPaddingAckTrace() const { return padding_acks_; }
+ 
+  private:
+   struct SsrcAndRtpSequencenumber {
+@@ -172,6 +176,7 @@
+       recently_acknowledged_packets_in_order_;
+   uint64_t acknowledgment_generation_ = 0;
+   FecFeedbackTracker fec_feedback_;
++  netherdesk::PaddingAckSnapshot padding_acks_{};
+ };
+ 
+ }  // namespace webrtc
+--- a/src/qos/transport_feedback_adapter.cc
++++ b/src/qos/transport_feedback_adapter.cc
+@@ -115,6 +115,12 @@
+       packet_to_send.packet_type() == RtpPacketMediaType::kAudio;
+   feedback.network_route = network_route_;
+   feedback.sent.pacing_info = pacing_info;
++  if (netherdesk::PaddingTraceEnabled() &&
++      packet_to_send.packet_type() == RtpPacketMediaType::kPadding) {
++    feedback.padding_kind = packet_to_send.is_keepalive() ? netherdesk::PaddingKind::Keepalive
++        : pacing_info.probe_cluster_id != PacedPacketInfo::kNotAProbe
++             ? netherdesk::PaddingKind::Probe : netherdesk::PaddingKind::Ordinary;
++  }
+   feedback.ssrc = packet_to_send.Ssrc();
+   feedback.rtp_sequence_number = packet_to_send.SequenceNumber();
+   if (packet_to_send.packet_type() == RtpPacketMediaType::kVideo)
+@@ -275,6 +281,11 @@
+     result.sent_packet = packet_feedback->sent;
+     result.previously_reported_lost = packet_feedback->reported_lost;
+     if (received) {
++      if (packet_feedback->padding_kind != netherdesk::PaddingKind::None) {
++        auto& count = padding_acks_[netherdesk::PaddingIndex(packet_feedback->padding_kind)];
++        ++count.packets;
++        count.feedback_bytes += packet_feedback->sent.size.bytes();
++      }
+       if (video_acks && packet_feedback->video_transport_sequence) {
+         (*video_acks)[key.ssrc].push_back(
+             {key.rtp_sequence_number, *packet_feedback->video_transport_sequence});
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -5146,6 +5146,43 @@
+   }
+   if (log) {
+     fec_log_ms_ = now_ms;
++    if (netherdesk::OfficeTraceEnabled()) {
++      const auto pacer = paced_sender_->GetPaddingPacerTrace();
++      const auto generator = paced_sender_->GetPaddingGeneratorTrace();
++      netherdesk::PaddingAckSnapshot ack;
++      {
++        std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
++        ack = transport_feedback_adapter_.GetPaddingAckTrace();
++      }
++      // Whitelist only cumulative counters and current aggregate state, no
++      // SSRC, remote ID, endpoints, payload/input/credentials or absolute clock.
++      LOG_INFO("NetherDesk padding trace: relay={} planned_pad_bps={} audio_reserve_bps={} "
++               "transport_estimate_bps={} bwe_in_alr={} congested={} queue_ms={} key_queued={} "
++               "queue_block_attempts={} congestion_block_attempts={} debt_block_attempts={} "
++               "schedule_queue={} schedule_congestion={} schedule_paused={} schedule_probe={} "
++               "schedule_before_media={} schedule_audio={} "
++               "gen_shutdown={} gen_paused={} gen_no_callback={} gen_idr_hold={} gen_no_video={} gen_empty={} "
++               "hold_requests={} hold_extended_ms={}",
++               relay_state, pacer.planned_bps, audio_reserve_bps_,target_bitrate_,
++               video_network_estimate_ && video_network_estimate_->in_alr,
++               is_congested_.load(), queue_ms, backlog.keyframe_ssrc != 0,
++               pacer.blocked[0],pacer.blocked[1],pacer.blocked[2],
++               pacer.blocked[3],pacer.blocked[4],pacer.blocked[5],
++               pacer.blocked[6],pacer.blocked[7],pacer.blocked[8],
++               generator.blocked[0],generator.blocked[1],generator.blocked[2],
++               generator.blocked[3],generator.blocked[4],generator.blocked[5],
++               generator.hold_requests,generator.hold_extended_ms);
++      const char* names[] = {"ordinary","probe","keepalive"};
++      for (size_t i=0;i<netherdesk::kPaddingKinds;++i) {
++        const auto& flow=pacer.flow[i];
++        LOG_INFO("NetherDesk padding flow: kind={} requested_payload_bytes={} "
++                 "generated_rtp_bytes={} generated_packets={} submitted_rtp_bytes={} "
++                 "submitted_packets={} rejected_packets={} ack_feedback_bytes={} ack_packets={}",
++                 names[i],flow.requested_payload_bytes,flow.generated_rtp_bytes,
++                 flow.generated_packets,flow.submitted_rtp_bytes,flow.submitted_packets,
++                 flow.rejected_packets,ack[i].feedback_bytes,ack[i].packets);
++      }
++    }
+     LOG_DEBUG("FEC pacer: dropped={} media_bps={} fec_bps={}",
+              paced_sender_->FecDroppedPackets(), media_total, fec_total);
+     const auto rtx_drops = paced_sender_->GetRtxDropStats();

@@ -80,3 +80,7 @@ opt-in spatial fallback, recovery guards and test limitations. Build source with
 ### Production GCC feedback replay laboratory
 
 This independent source-only branch isolates estimator/padding/weak-link behavior with a [synthetic feedback laboratory](netherdesk/GCC_FEEDBACK_LAB.md). It does not modify the shipping bitrate policy or claim live network performance.
+
+### Native sender/feedback loop and padding trace
+
+[Real sender replay and aggregate diagnostics](netherdesk/PACER_FEEDBACK_LOOP.md) exercise production pacer/RTP/feedback/GCC with synthetic inputs; keep the existing transmission and security policies.

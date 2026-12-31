@@ -32,13 +32,14 @@ def provenance(source, platform):
         raise ValueError("overlay checkout not equal to workflow SHA")
     office = platform == "windows" and (mini/"src/transport/netherdesk_office_relay.h").is_file()
     lowband = platform == "windows" and (mini/"src/transport/netherdesk_low_bandwidth_guard.h").is_file()
+    padding_trace = platform == "windows" and (mini/"src/common/netherdesk_padding_trace.h").is_file()
     security = platform == "windows" and (source/"apps/desktop/src/platform/windows/service/netherdesk_service_security.h").is_file()
     return {
         "kind": "NetherDesk development build (not CrossDesk official)",
         "platform": platform,
         "overlay_revision": overlay,
         "corresponding_source": f"https://github.com/Solstica/NetherDesk/tree/{overlay}",
-        "rebuild": "python netherdesk/bootstrap.py source" + (" --keyboard-redirection --wan-office" if office else " --wan-experiment" if platform == "windows" else "") + (" --service-hardening" if security else "") + (" --low-bandwidth-office" if lowband else ""),
+        "rebuild": "python netherdesk/bootstrap.py source" + (" --keyboard-redirection --wan-office" if office else " --wan-experiment" if platform == "windows" else "") + (" --service-hardening" if security else "") + (" --low-bandwidth-office" if lowband else "") + (" --padding-trace" if padding_trace else ""),
         "crossdesk": LOCK["commit"],
         "minirtc": LOCK["minirtc"]["commit"],
         "sender_experiment": platform == "windows",
@@ -46,6 +47,7 @@ def provenance(source, platform):
         **({"service_hardening": "protected deployment, local peer authorization, private secure-capture IPC, native SAS policy",
             "independent_defender": "NOT_TESTED"} if security else {}),
         **({"low_bandwidth_office": "opt-in fresh-feedback weak relay spatial cap; no GCC or authorization changes"} if lowband else {}),
+        **({"padding_trace": "aggregate sender padding, generation and matched feedback counters; no rate/queue policy changes; enable Office trace"} if padding_trace else {}),
         "version": VERSION,
         "signing": "unsigned application; upstream signed driver files unchanged" if platform == "windows" else "ephemeral Gradle debug key",
         "testing": "build-time file verification only, not Windows/Android hardware or network performance validation",
@@ -68,7 +70,7 @@ def package(source, output, platform):
         # Upstream pkg.ps1 checks PE architecture, complete native DLL set,
         # signed driver component hashes and portable-vs-installer identity.
         original = source/"apps/desktop/scripts/windows"/f"crossdesk-win-x64-portable-{VERSION}.zip"
-        binary = output/("NetherDesk-win-x64-low-bandwidth-office-dev.zip" if info.get("low_bandwidth_office") else "NetherDesk-win-x64-service-hardening-dev.zip" if info.get("service_hardening") else "NetherDesk-win-x64-dev.zip")
+        binary = output/("NetherDesk-win-x64-padding-trace-dev.zip" if info.get("padding_trace") else "NetherDesk-win-x64-low-bandwidth-office-dev.zip" if info.get("low_bandwidth_office") else "NetherDesk-win-x64-service-hardening-dev.zip" if info.get("service_hardening") else "NetherDesk-win-x64-dev.zip")
         required={"crossdesk.exe","slint_cpp.dll","wgc_plugin.dll","crossdesk_service.exe",
                   "crossdesk_session_helper.exe","crossdesk_privacy_cursor_helper.exe","crossdesk_privacy_window.dll",
                   "vdd/license.txt"}
@@ -86,6 +88,8 @@ def package(source, output, platform):
             dst.write(source/"deps/submodules/minirtc/THIRD_PARTY_NOTICES.md","MiniRTC-THIRD-PARTY-NOTICES.md")
             dst.write(OVERLAY/"netherdesk/TRY_DEV.md","TRY_DEV.md")
             dst.write(OVERLAY/"netherdesk/host-check.html","host-check.html")
+            if info.get("padding_trace"):
+                dst.write(OVERLAY/"netherdesk/PACER_FEEDBACK_LOOP.md","PACER_FEEDBACK_LOOP.md")
             if info.get("low_bandwidth_office"):
                 dst.write(OVERLAY/"netherdesk/LOW_BANDWIDTH.md","LOW_BANDWIDTH.md")
             if info.get("service_hardening"):

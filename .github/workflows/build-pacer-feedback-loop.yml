@@ -1,0 +1,136 @@
+name: NetherDesk native pacer feedback and trace experiment
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/pacer-feedback-loop]
+    paths:
+      - '.github/workflows/build-pacer-feedback-loop.yml'
+      - 'netherdesk/pacer-lab/**'
+      - 'netherdesk/padding-trace.patch'
+      - 'netherdesk/bootstrap.py'
+      - 'netherdesk/package_dev.py'
+permissions:
+  contents: read
+concurrency:
+  group: netherdesk-pacer-feedback-loop-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  XMAKE_MIN: "3.1.1"
+  CUDA_VERSION: "12.6.3"
+  CROSSDESK_VERSION: "1.7.14-1"
+  CROSSDESK_RELEASE_BUILD: "NO"
+jobs:
+  policy:
+    name: Actual production pacer + feedback and security regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - run: |
+          python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office --padding-trace
+          c++ -std=c++17 -pthread -O2 -Wall -Wextra -Werror -Isource/apps/desktop/src/platform/windows/service netherdesk/tests/service_policy.cpp -o service-policy
+          ./service-policy
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Isource/deps/submodules/minirtc/src/transport -Isource/deps/submodules/minirtc/src/media/resolution_adapter netherdesk/tests/low_bandwidth_guard.cpp -o low-bandwidth
+          ./low-bandwidth
+          python netherdesk/pacer-lab/build_loop.py source/deps/submodules/minirtc --trace
+          python netherdesk/pacer-lab/run_loop.py --quick
+  windows:
+    name: Windows x64 full developer build (padding trace and prior hardening)
+    needs: policy
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      XMAKE_GLOBALDIR: D:\xmake_netherdesk
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - name: Materialize full locked desktop source
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office --padding-trace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile and run benign Windows security fixtures
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /DUNICODE /D_UNICODE /I source\apps\desktop\src\platform\windows\service netherdesk\tests\service_security_windows.cpp advapi32.lib wtsapi32.lib ole32.lib /Fe:service-security-fixture.exe
+          if errorlevel 1 exit /b 1
+          service-security-fixture.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /I source\apps\desktop\src\platform\windows\service netherdesk\tests\service_policy.cpp /Fe:service-policy.exe
+          if errorlevel 1 exit /b 1
+          service-policy.exe
+          if errorlevel 1 exit /b 1
+      - name: Native Windows low bandwidth guard test
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /I source\deps\submodules\minirtc\src\transport /I source\deps\submodules\minirtc\src\media\resolution_adapter netherdesk\tests\low_bandwidth_guard.cpp /Fe:low-bandwidth.exe
+          if errorlevel 1 exit /b 1
+          low-bandwidth.exe
+          if errorlevel 1 exit /b 1
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a # v1.2.5
+        with:
+          xmake-version: ${{ env.XMAKE_MIN }}
+          actions-cache-folder: ${{ runner.temp }}/netherdesk-xmake
+          actions-cache-key: netherdesk-windows-2022-xmake-3.1.1
+      - name: Install AMD AMF headers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a # v1.4.35
+          path: source/build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+      - name: Prepare CUDA SDK (NVENC and NVDEC enabled, like upstream x64)
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake create cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location cuda
+          xmake g --theme=plain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake require -vy '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = xmake require --info '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+          if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
+          $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+          if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers" }
+          "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          Pop-Location
+      - name: Build portable x64 with AMF, WMF and NVCodec
+        shell: pwsh
+        working-directory: source
+        run: |
+          xmake --version
+          $amf = Join-Path (Get-Location) "build\amf-sdk"
+          xmake f -v -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:CROSSDESK_VERSION" --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amf" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:CROSSDESK_VERSION -Arch x64 -Portable
+      - name: Package verified Windows output and corresponding source information
+        shell: pwsh
+        run: python netherdesk/package_dev.py windows --source source --output dist-windows
+      - name: Upload test artifact (no Release, installer or signing)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: NetherDesk-win-x64-padding-trace-${{ github.sha }}
+          path: dist-windows/
+          if-no-files-found: error
+          retention-days: 14
