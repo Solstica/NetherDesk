@@ -17,7 +17,8 @@ $start.FileName = $exe
 $start.WorkingDirectory = $PSScriptRoot
 $start.UseShellExecute = $false
 foreach ($key in @('NETHERDESK_OFFICE_RELAY_KBPS','NETHERDESK_OFFICE_RELAY_QUEUE',
-                   'NETHERDESK_OFFICE_TRACE','NETHERDESK_OFFICE_ENDPOINT','NETHERDESK_WAN_QUEUE','NETHERDESK_LOW_BW_OFFICE')) {
+                   'NETHERDESK_OFFICE_TRACE','NETHERDESK_OFFICE_ENDPOINT','NETHERDESK_WAN_QUEUE','NETHERDESK_LOW_BW_OFFICE',
+                   'NETHERDESK_PRIVATE_TURN_URL','NETHERDESK_PRIVATE_TURN_EXPIRY_UTC')) {
   $start.EnvironmentVariables.Remove($key)
 }
 $start.EnvironmentVariables['NETHERDESK_OFFICE_TRACE'] = '1'

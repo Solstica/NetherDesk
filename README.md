@@ -76,3 +76,8 @@ This separate branch is not a signed or independently antivirus-cleared release.
 See [low-bandwidth office notes](netherdesk/LOW_BANDWIDTH.md) for the independent,
 opt-in spatial fallback, recovery guards and test limitations. Build source with
 `python netherdesk/bootstrap.py source --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office`.
+
+### Local-only TURN experiment (native Windows ID)
+
+See [private TURN selection, security boundaries and validation](netherdesk/PRIVATE_TURN.md).
+No provider deployed, no network improvement claimed.

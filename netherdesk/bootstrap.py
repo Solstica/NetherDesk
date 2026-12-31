@@ -13,7 +13,9 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False, low_bandwidth_office=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False, low_bandwidth_office=False, private_turn=False):
+    if private_turn and not (low_bandwidth_office and keyboard_redirection and wan_office and service_hardening):
+        raise ValueError("private TURN requires the locked weak-relay and security baseline")
     if low_bandwidth_office and not (wan_office and service_hardening):
         raise ValueError("low-bandwidth experiment requires WAN office and security hardening")
     if wan_experiment and wan_office:
@@ -72,6 +74,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
         header="src/transport/netherdesk_low_bandwidth_guard.h"
         shutil.copy2(HERE/"low_bandwidth_guard.h",dest/path/header)
         git(dest/path,"add","--",header)
+    if private_turn:
+        git(dest/path,"apply","--check",HERE/"private-turn-minirtc.patch")
+        git(dest/path,"apply","--index",HERE/"private-turn-minirtc.patch")
     if lan_diagnostics or keyboard_shortcuts or workstation_controls or keyboard_redirection:
         git(dest,"apply","--check",HERE/"lan-diagnostics.patch")
         git(dest,"apply","--index",HERE/"lan-diagnostics.patch")
@@ -95,6 +100,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
     if service_hardening:
         git(dest, "apply", "--check", HERE/"service-hardening.patch")
         git(dest, "apply", "--index", HERE/"service-hardening.patch")
+    if private_turn:
+        git(dest, "apply", "--check", HERE/"private-turn-desktop.patch")
+        git(dest, "apply", "--index", HERE/"private-turn-desktop.patch")
     shutil.copy2(HERE.parent/"README.md", dest/"README.md")
     # Copy only tracked overlay files, not local test outputs, secrets or untracked additions.
     paths = git(HERE.parent, "ls-files", "-z", "--", "netherdesk", capture=True).split("\0")
@@ -121,8 +129,9 @@ def main():
     parser.add_argument("--wan-office", action="store_true", help="apply the opt-in TURN desktop office ceilings, queue guard, and local timing trace")
     parser.add_argument("--service-hardening", action="store_true", help="apply defensive Windows service authorization and protected deployment checks")
     parser.add_argument("--low-bandwidth-office", action="store_true", help="opt-in temporary weak-relay spatial ceiling and aggregate diagnostics")
+    parser.add_argument("--private-turn", action="store_true", help="explicit native ID private TURN experiment; still requires the public ticket and full SRTP")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening,args.low_bandwidth_office)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening,args.low_bandwidth_office,args.private_turn)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0

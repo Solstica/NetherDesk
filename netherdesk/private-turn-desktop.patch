@@ -1,0 +1,245 @@
+diff --git a/apps/desktop/src/app/main.cpp b/apps/desktop/src/app/main.cpp
+index 44aa6177..ed0cc8af 100644
+--- a/apps/desktop/src/app/main.cpp
++++ b/apps/desktop/src/app/main.cpp
+@@ -28,6 +28,7 @@
+ #include "platform/windows/virtual_display/vdd_display.h"
+ #include "service_host.h"
+ #include "netherdesk_service_security.h"
++#include "netherdesk_private_turn_windows.h"
+ #include "service_lifetime.h"
+ #include "shutdown_order.h"
+ #include "unattended_config.h"
+@@ -323,6 +324,19 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
+       std::filesystem::path(crossdesk::platform::CurrentExecutablePath()).u8string());
+ #endif
+ 
++#ifdef _WIN32
++  if (crossdesk::private_turn::Requested() &&
++      (login_launch || HasArgument(argc, argv, "--child") ||
++       !crossdesk::private_turn::InteractiveUser() ||
++       crossdesk::QueryCrossDeskServiceRegistration(GetSiblingServiceExecutablePath().wstring()) !=
++           crossdesk::ServiceRegistrationState::not_installed)) {
++    crossdesk::get_logger()->error("Private TURN requires an interactive GUI without an installed service");
++    MessageBoxW(nullptr, L"Private TURN is an interactive developer experiment. "
++      L"Do not use it with the Windows service or automatic login launch.",
++      L"NetherDesk", MB_OK | MB_ICONERROR);
++    return 1;
++  }
++#endif
+   if (HasArgument(argc, argv, "--child")) {
+     // Compatibility with a supervisor from an older, still-running build.
+     crossdesk::Render render;
+@@ -330,13 +344,30 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
+   }
+ 
+ #ifdef _WIN32
+-  TryStartManagedWindowsService();
++  if (!crossdesk::private_turn::Requested()) TryStartManagedWindowsService();
+ #endif
+ 
+   // Keep the startup configuration: loading it also repairs invalid settings.
+   auto config =
+       std::make_unique<crossdesk::ConfigCenter>(cache_path / "config.ini");
+   bool enable_daemon = config->IsEnableDaemon();
++#ifdef _WIN32
++  if (crossdesk::private_turn::Requested()) {
++    bool valid = false;
++    try {
++      crossdesk::private_turn::LoadResult local;
++      valid = !enable_daemon && config->IsTrustedDevicesOnly() &&
++          crossdesk::private_turn::Load(local) == crossdesk::private_turn::Status::Ready;
++    } catch (...) {}
++    if (!valid) {
++      crossdesk::get_logger()->error("Private TURN local configuration refused");
++      MessageBoxW(nullptr, L"Private TURN requires trusted-devices-only mode, "
++        L"no runtime daemon, and temporary credentials in your Windows Credential Manager.",
++        L"NetherDesk", MB_OK | MB_ICONERROR);
++      return 1;
++    }
++  }
++#endif
+ #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+   if (!config->MigrateAutostart()) {
+     crossdesk::get_logger()->warn(
+diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
+index e5a7120b..13e93ec8 100644
+--- a/apps/desktop/src/config_center/config_center.cpp
++++ b/apps/desktop/src/config_center/config_center.cpp
+@@ -21,6 +21,7 @@
+ #include <minirtc.h>
+ 
+ #ifdef _WIN32
++#include "netherdesk_private_turn_windows.h"
+ #include "platform/windows/runtime_daemon.h"
+ #include "platform/windows/service/autostart_control.h"
+ #endif
+@@ -936,6 +937,26 @@ MiniRtcPeerPtr* ConfigCenter::CreateIdPeer(const MiniRtcParams* params, const ch
+   const auto p = GetProxySettings();
+   if (!ValidProxySettings(p)) return nullptr;
+   MiniRtcPeerPtr* peer = nullptr;
++#ifdef _WIN32
++  if (private_turn::Requested()) {
++    try {
++      private_turn::LoadResult local;
++      if (p.Full() || IsEnableDaemon() || !IsTrustedDevicesOnly() ||
++          private_turn::Load(local) != private_turn::Status::Ready) {
++        LOG_ERROR("Private TURN unavailable: require interactive trusted-only mode, no full proxy/daemon, and temporary local credentials");
++        return nullptr;
++      }
++      const auto view = local.View();
++      peer = MiniRtcCreatePeerWithLocalTurn(params, log, codec, p.url.c_str(), &view);
++      if (!peer) LOG_ERROR("Private TURN peer rejected: check expiry, SRTP and TURN transport");
++      // No fallback, and no public path history for this experimental peer.
++      return peer;
++    } catch (...) {
++      LOG_ERROR("Private TURN local credential setup failed");
++      return nullptr;
++    }
++  }
++#endif
+   if (!p.Full()) {
+     peer = MiniRtcCreatePeerWithSignalingProxy(params, log, codec, p.url.c_str());
+   } else {
+diff --git a/apps/desktop/src/config_center/netherdesk_private_turn_windows.h b/apps/desktop/src/config_center/netherdesk_private_turn_windows.h
+new file mode 100644
+index 00000000..b781bd1b
+--- /dev/null
++++ b/apps/desktop/src/config_center/netherdesk_private_turn_windows.h
+@@ -0,0 +1,136 @@
++// NetherDesk experimental private TURN selection; current-user GUI only. GPL-3.0.
++#pragma once
++#ifdef _WIN32
++#include <windows.h>
++#include <wincred.h>
++#include <array>
++#include <charconv>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <minirtc_types.h>
++
++namespace crossdesk::private_turn {
++inline constexpr wchar_t kUrl[] = L"NETHERDESK_PRIVATE_TURN_URL";
++inline constexpr wchar_t kExpiry[] = L"NETHERDESK_PRIVATE_TURN_EXPIRY_UTC";
++inline constexpr wchar_t kCredentialPrefix[] = L"NetherDesk.PrivateTURN/";
++
++inline bool IsPresent(const wchar_t* name) {
++  SetLastError(ERROR_SUCCESS);
++  return GetEnvironmentVariableW(name, nullptr, 0) != 0 ||
++         GetLastError() != ERROR_ENVVAR_NOT_FOUND;
++}
++inline bool Requested() { return IsPresent(kUrl) || IsPresent(kExpiry); }
++
++inline bool InteractiveUser() {
++  DWORD session = 0;
++  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0)
++    return false;
++  HANDLE token = nullptr;
++  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
++  alignas(TOKEN_USER) std::array<BYTE, 1024> info{};
++  DWORD needed = 0;
++  const bool ok = GetTokenInformation(token, TokenUser, info.data(),
++      static_cast<DWORD>(info.size()), &needed) != FALSE;
++  const auto* user = reinterpret_cast<const TOKEN_USER*>(info.data());
++  const bool accepted = ok && IsValidSid(user->User.Sid) &&
++      !IsWellKnownSid(user->User.Sid, WinLocalSystemSid) &&
++      !IsWellKnownSid(user->User.Sid, WinLocalServiceSid) &&
++      !IsWellKnownSid(user->User.Sid, WinNetworkServiceSid);
++  CloseHandle(token);
++  return accepted;
++}
++
++inline bool AsciiToken(std::wstring_view value, std::string& output) {
++  if (value.empty() || value.size() > 512) return false;
++  for (auto c : value) if (c < 0x21 || c > 0x7e) return false;
++  output.clear();
++  output.reserve(value.size());
++  for (auto c : value) output.push_back(static_cast<char>(c));
++  return true;
++}
++inline bool ReadEnv(const wchar_t* name, std::string& output) {
++  std::array<wchar_t,513> buffer{};
++  const auto count = GetEnvironmentVariableW(name, buffer.data(),
++                                               static_cast<DWORD>(buffer.size()));
++  return count && count < buffer.size() &&
++      AsciiToken({buffer.data(), count}, output);
++}
++struct LoadResult {
++  std::string url, username, password;
++  int64_t expires_at = 0;
++  LoadResult() = default;
++  LoadResult(const LoadResult&) = delete;
++  LoadResult& operator=(const LoadResult&) = delete;
++  ~LoadResult() {
++    if (!username.empty()) SecureZeroMemory(username.data(), username.size());
++    if (!password.empty()) SecureZeroMemory(password.data(), password.size());
++  }
++  MiniRtcLocalTurnConfig View() const {
++    return {sizeof(MiniRtcLocalTurnConfig), MiniRtcLocalTurnVersion,
++            url.data(), url.size(), username.data(), username.size(),
++            password.data(), password.size(), expires_at};
++  }
++};
++enum class Status { Absent, Invalid, Ready };
++
++namespace detail {
++inline bool ReadCurrentUserCredential(LoadResult& result) {
++  const std::wstring target = std::wstring(kCredentialPrefix) +
++                               std::wstring(result.url.begin(), result.url.end());
++  PCREDENTIALW entry = nullptr;
++  if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &entry) || !entry)
++    return false;
++  struct EntryGuard {
++    PCREDENTIALW item;
++    ~EntryGuard() {
++      if (item->CredentialBlob && item->CredentialBlobSize)
++        SecureZeroMemory(item->CredentialBlob, item->CredentialBlobSize);
++      CredFree(item);
++    }
++  } guard{entry};
++  if (!entry->UserName || !entry->CredentialBlob || !entry->CredentialBlobSize ||
++      entry->CredentialBlobSize % sizeof(wchar_t) ||
++      entry->CredentialBlobSize > 513 * sizeof(wchar_t))
++    return false;
++  size_t user_length = 0;
++  while (user_length <= 512 && entry->UserName[user_length]) ++user_length;
++  if (user_length > 512 ||
++      !AsciiToken({entry->UserName, user_length}, result.username))
++    return false;
++  // Credential Manager GUI stores a UTF-16 password. Allow one trailing NUL;
++  // reject embedded NUL, non-ASCII, and oversized provider tokens.
++  struct SecretBuffer {
++    std::array<wchar_t, 513> text{};
++    ~SecretBuffer() { SecureZeroMemory(text.data(), sizeof(text)); }
++  } secret;
++  std::memcpy(secret.text.data(), entry->CredentialBlob, entry->CredentialBlobSize);
++  size_t length = entry->CredentialBlobSize / sizeof(wchar_t);
++  if (length && secret.text[length - 1] == 0) --length;
++  if (!AsciiToken({secret.text.data(), length}, result.password))
++    return false;
++  return true;
++}
++}  // namespace detail
++
++inline Status Load(LoadResult& result) {
++  if (!Requested()) return Status::Absent;
++  std::string expiry;
++  if (!InteractiveUser() || !ReadEnv(kUrl, result.url) ||
++      !ReadEnv(kExpiry, expiry) || expiry.size() > 19)
++    return Status::Invalid;
++  // Do not look up arbitrary target names. The native RTC URI parser performs
++  // full validation again before constructing the local allocation.
++  if (result.url.rfind("turn:", 0) != 0 ||
++      result.url.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:._-%[]?=")
++          != std::string::npos)
++    return Status::Invalid;
++  auto parsed = std::from_chars(expiry.data(), expiry.data() + expiry.size(),
++                                result.expires_at);
++  if (parsed.ec != std::errc{} || parsed.ptr != expiry.data() + expiry.size() ||
++      result.expires_at <= 0) return Status::Invalid;
++  return detail::ReadCurrentUserCredential(result) ? Status::Ready : Status::Invalid;
++}
++}  // namespace crossdesk::private_turn
++#endif
