@@ -12,7 +12,11 @@ flags=(['-DND_PADDING_TRACE_LAB'] if '--trace' in sys.argv else [])+['-std=c++17
 def compile_(s):
     t=obj/(s.name+'.o')
     # Existing named objects always rebuilt, so switching locked trees is safe.
-    subprocess.run(['g++',*flags,'-c',str(s),'-o',str(t)],check=True)
+    # Lab-only logger: enable the existing native controller/probe DEBUG
+    # snapshots in three units. Runtime builds never see this macro.
+    debug = ['-DND_LAB_DEBUG'] if '--field-debug' in sys.argv and s.name in (
+        'congestion_control.cpp', 'probe_controller.cc', 'loss_based_bwe_v2.cc') else []
+    subprocess.run(['g++',*flags,*debug,'-c',str(s),'-o',str(t)],check=True)
     return t
 with ThreadPoolExecutor(max_workers=3) as pool: targets=list(pool.map(compile_,srcs))
 subprocess.run(['g++','-pthread','-Wl,--gc-sections',*map(str,targets),'-o',str(here/'pacer-feedback-loop')],check=True)

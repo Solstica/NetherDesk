@@ -35,11 +35,19 @@ class VirtualClock : public webrtc::Clock {
 };
 struct Scenario { const char* name; bool relay; int duration_ms, recovered_ms, audio_bps;
                   bool trace_loss, persistent, queue_stress, no_padding, hold_stress;
-                  int64_t capacity_bps; double demand; };
+                  int64_t capacity_bps; double demand; int field_model=0; };
 struct Impairment {double loss; int rtt,jitter;};
 Impairment Sample(const Scenario& sc,int t) {
   static constexpr double loss[]={.49,.32,.40,.41,.19,.33,.25,.04,.51,0,0,0};
   static constexpr int rtt[]={170,65,60,90,90,85,85,65,60,60,75,75};
+  if(sc.field_model) {
+    // Independent stress assumptions, not a reconstruction of user's network.
+    double loss=0;
+    if(sc.field_model==1) loss=t<45000?.40:0;
+    if(sc.field_model==2) loss=t<45000?.40:((t-45000)%35000<15000?0:.32);
+    if(sc.field_model==4) loss=.51;
+    return {loss,sc.relay?75:14,sc.relay?5:1};
+  }
   if(sc.trace_loss) {
     size_t i=std::min(t/5000,11);
     return {loss[i],rtt[i],4};
@@ -224,7 +232,11 @@ class Loop {
     int64_t reverse_us=(sc_.relay?30:7)*1000;
     int jitter=impairment.jitter?int(rng_()%unsigned(2*impairment.jitter+1))-impairment.jitter:0;
     int64_t start=std::max(sent,wire_free_);
-    int64_t service=(bytes*8000000LL+sc_.capacity_bps-1)/sc_.capacity_bps;
+    // Residual service rate sensitivity model; no real UU or other flow.
+    int64_t capacity=sc_.capacity_bps;
+    if(sc_.field_model==3&&(Now()<45000||((Now()-45000)%35000>=15000&&Now()<150000)))
+      capacity=180000;
+    int64_t service=(bytes*8000000LL+capacity-1)/capacity;
     bool queue_drop=start-sent>250000;
     if(!queue_drop)wire_free_=start+service;
     bool lost=queue_drop||dist_(rng_)<impairment.loss;
@@ -277,7 +289,8 @@ class Loop {
     if(backlog.remaining>TimeDelta::Millis(80)||backlog.oldest>=TimeDelta::Millis(100)||backlog.keyframe_ssrc){++out_.rejected_frames;return;}
     bool key=!out_.frames||(sc_.queue_stress&&ms>=sc_.recovered_ms&&ms%2000<200);
     int64_t media_bps=std::max<int64_t>(20000,target_-sc_.audio_bps);
-    int bytes=std::clamp(int(media_bps*sc_.demand/40.0),100,100000);
+    const double frame_demand=sc_.field_model?((ms%10000<2000)?.60:.025):sc_.demand;
+    int bytes=std::clamp(int(media_bps*frame_demand/40.0),100,100000);
     if(key)bytes=std::max(bytes,sc_.queue_stress?12000:7000);
     // Benign synthetic Annex B bytes, not a decodable/meaningful video frame.
     std::vector<uint8_t> nal(bytes+4,0x55);nal[0]=nal[1]=nal[2]=0;nal[3]=1;nal[4]=key?38:2;nal[5]=1;
@@ -328,7 +341,13 @@ int main(int argc,char**argv){
     {"relay_idr_queue",true,105000,45000,0,true,false,true,false,false,5000000,.6},
     {"relay_idr_hold",true,105000,45000,0,true,false,true,false,true,5000000,.6},
     {"relay_loss",true,60000,60000,0,false,true,false,false,false,5000000,.9},
-    {"relay_limited",true,90000,90000,0,false,false,false,false,false,250000,.9}
+    {"relay_limited",true,90000,90000,0,false,false,false,false,false,250000,.9},
+    {"field_clean_sparse",true,150000,45000,0,false,false,false,false,false,5000000,.6,1},
+    {"field_intermittent_sparse",true,210000,45000,0,false,false,false,false,false,5000000,.6,2},
+    {"field_residual_capacity",true,210000,45000,0,false,false,false,false,false,5000000,.6,3},
+    {"field_persistent_sparse",true,150000,45000,0,false,false,false,false,false,5000000,.6,4},
+    {"field_low_capacity_sparse",true,150000,45000,0,false,false,false,false,false,250000,.6,5},
+    {"field_p2p_sparse",false,150000,45000,0,false,false,false,false,false,8000000,.6,6}
   };
   auto sc=std::find_if(scenarios.begin(),scenarios.end(),[&](const auto&s){return s.name==std::string(argv[1]);});
   if(sc==scenarios.end())return 2;
