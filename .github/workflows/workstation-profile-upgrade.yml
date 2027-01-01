@@ -1,0 +1,86 @@
+name: NetherDesk standalone side-by-side profile upgrade
+on:
+  push:
+    branches: [fix/workstation-profile-upgrade]
+    paths:
+      - 'netherdesk/profile-upgrade/**'
+      - '.github/workflows/workstation-profile-upgrade.yml'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Build standalone .NET Framework 4.x asInvoker tool and independent fixtures
+        shell: cmd
+        run: |
+          mkdir dist
+          set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:UpgradeProgram /r:System.ServiceProcess.dll /win32manifest:netherdesk\profile-upgrade\asInvoker.manifest /out:dist\Copy-NetherDeskProfile.exe netherdesk\profile-upgrade\ProfileUpgrade.cs
+          if errorlevel 1 exit /b 1
+          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:UpgradeFixture /r:System.ServiceProcess.dll /win32manifest:netherdesk\profile-upgrade\asInvoker.manifest /out:profile-fixture.exe netherdesk\profile-upgrade\ProfileUpgrade.cs netherdesk\profile-upgrade\Fixture.cs
+          if errorlevel 1 exit /b 1
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 netherdesk\tests\profile_migration_acl.cpp advapi32.lib /Fe:acl-probe.exe
+          if errorlevel 1 exit /b 1
+      - name: Actual standard-user synthetic file and native ACL tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $folder=Join-Path $env:SystemDrive ('\NDRecoveryCI-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          $account='ndrepair'+[Guid]::NewGuid().ToString('N').Substring(0,7)
+          $secret='A!7'+[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')
+          $localPassword=ConvertTo-SecureString $secret -AsPlainText -Force
+          $u=New-LocalUser -Name $account -Password $localPassword -Description 'Disposable synthetic profile recovery fixture'
+          try {
+            $users=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            if(!(@(Get-LocalGroupMember -SID $users|Where-Object {$_.SID -eq $u.SID}).Count)){Add-LocalGroupMember -SID $users -Member $u}
+            $acl=Get-Acl -LiteralPath $folder
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($u.SID,[System.Security.AccessControl.FileSystemRights]::Modify,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+            Set-Acl -LiteralPath $folder -AclObject $acl
+            Copy-Item -LiteralPath @('.\dist\Copy-NetherDeskProfile.exe','.\profile-fixture.exe','.\acl-probe.exe') -Destination $folder
+            Copy-Item -LiteralPath .\netherdesk\profile-upgrade\LegacyPathFixture.config -Destination (Join-Path $folder 'profile-fixture.exe.config')
+            $cred=[pscredential]::new(('.\'+$account),$localPassword)
+            $stdout=Join-Path $env:RUNNER_TEMP 'ndrepair-stdout.txt'
+            $stderr=Join-Path $env:RUNNER_TEMP 'ndrepair-stderr.txt'
+            $p=Start-Process -FilePath (Join-Path $folder 'profile-fixture.exe') -WorkingDirectory $folder -Credential $cred -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            Get-Content -LiteralPath $stdout
+            Get-Content -LiteralPath $stderr
+            if($p.ExitCode -ne 0){throw 'Ordinary-user synthetic fixture failed.'}
+          } finally {
+            Remove-LocalUser -Name $account -ErrorAction SilentlyContinue
+            $secret=$null
+          }
+      - name: Record source and artifact hash
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $hash=(Get-FileHash -LiteralPath .\dist\Copy-NetherDeskProfile.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Copy-NetherDeskProfile.exe" | Set-Content -Encoding ASCII -LiteralPath .\dist\SHA256SUMS.txt
+          @{
+            kind='Unsigned standalone side-by-side private profile copy utility'
+            source_revision=$env:GITHUB_SHA
+            workflow_run=$env:GITHUB_RUN_ID
+            old_package_pin='7dfebd4f2d5858b5855be2b49f6c8905a7438f5d'
+            new_package_pin='54df09ba1c475e9a6c9e5727cce8eff84e0f27a2'
+            old_exe_sha256='f0022aba4cfb5e987ad5d708458ca496610f25e5eabcf8e22fdb9223944abfa9'
+            new_exe_sha256='41722ad9a2aa6ad2f0a8f2edb0e5f79488dbd1e8e7af35c864d967668e804c1e'
+            signing='unsigned asInvoker'
+            runtime='.NET Framework 4.x, x64'
+            verification='actual ordinary-user Windows native ACL/byte and source immutability fixture, no destination overwrite, 255-character path; real user profile NOT_TESTED'
+            independent_defender='NOT_TESTED'
+          } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath .\dist\NETHERDESK-SOURCE.json
+          Copy-Item -LiteralPath .\netherdesk\profile-upgrade\README.md -Destination .\dist
+      - name: Upload small developer tool only after fixtures pass
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: NetherDesk-profile-upgrade-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
