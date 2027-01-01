@@ -1,0 +1,36 @@
+name: NetherDesk offline ordinary-user real GUI verification
+on:
+  push:
+    branches: [experiment/startup-gui-offline]
+    paths:
+      - '.github/workflows/startup-gui-offline.yml'
+      - 'netherdesk/tests/startup_gui_offline.ps1'
+      - 'netherdesk/tests/startup_gui_observer.cs'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Retrieve exact previously verified artifacts only
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $env:RUNNER_TEMP 'NetherDesk GUI archived'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          foreach($item in @(@{Tag='input';Id='18382157458'},@{Tag='integrated';Id='18383761692'})){
+            $out=Join-Path $dir ($item.Tag+'.zip')
+            & curl.exe --fail --silent --show-error --location --max-time 120 --header "Authorization: Bearer $env:GH_TOKEN" --output $out "https://api.github.com/repos/Solstica/NetherDesk/actions/artifacts/$($item.Id)/zip"
+            if($LASTEXITCODE -ne 0){throw 'Artifact retrieval failed.'}
+          }
+      - name: Confirm isolation then observe actual normal GUI, or refuse
+        shell: powershell
+        run: |
+          & .\netherdesk\tests\startup_gui_offline.ps1
