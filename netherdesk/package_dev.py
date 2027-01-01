@@ -30,18 +30,28 @@ def provenance(source, platform):
     overlay = rev(OVERLAY)
     if os.environ.get("GITHUB_SHA") and overlay != os.environ["GITHUB_SHA"]:
         raise ValueError("overlay checkout not equal to workflow SHA")
+    workstation = (source/"apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteFileDrop.java").is_file() and (source/"apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteGameStick.java").is_file()
     office = platform == "windows" and (mini/"src/transport/netherdesk_office_relay.h").is_file()
     lowband = platform == "windows" and (mini/"src/transport/netherdesk_low_bandwidth_guard.h").is_file()
     padding_trace = platform == "windows" and (mini/"src/common/netherdesk_padding_trace.h").is_file()
     security = platform == "windows" and (source/"apps/desktop/src/platform/windows/service/netherdesk_service_security.h").is_file()
     private_turn = platform == "windows" and (mini/"src/ice/netherdesk_local_turn.h").is_file()
     input_recovery = platform == "windows" and (source/"apps/desktop/src/platform/windows/service/netherdesk_input_recovery.h").is_file()
+    mode_pin = None
+    if workstation and platform == "windows":
+        mode_directory = Path(os.environ["NETHERDESK_MODE_OUTPUT"])
+        mode_pin = json.loads((mode_directory/"MODE-LAUNCHER-PIN.json").read_bytes())
     return {
+        **({"native_auto_menu": mode_pin} if mode_pin else {}),
         "kind": "NetherDesk development build (not CrossDesk official)",
         "platform": platform,
         "overlay_revision": overlay,
         "corresponding_source": f"https://github.com/Solstica/NetherDesk/tree/{overlay}",
         "rebuild": "python netherdesk/bootstrap.py source" + (" --keyboard-redirection --wan-office" if office else " --wan-experiment" if platform == "windows" else "") + (" --service-hardening" if security else "") + (" --low-bandwidth-office" if lowband else "") + (" --padding-trace" if padding_trace else "") + (" --input-recovery" if input_recovery else "") + (" --private-turn" if private_turn else ""),
+        **({"rebuild": f"python netherdesk/materialize_workstation.py source --platform {platform}",
+            "workstation": "combined confirmed file drop, completion-only Windows receipt, and game controls",
+            "android_application_id": "cn.crossdesk.mobile.netherdeskworkgame",
+            "android_pairing_identity": "new side-by-side installation; separate key; no old APK overwrite"} if workstation else {}),
         "crossdesk": LOCK["commit"],
         "minirtc": LOCK["minirtc"]["commit"],
         "sender_experiment": platform == "windows",
@@ -75,7 +85,7 @@ def package(source, output, platform):
         # Upstream pkg.ps1 checks PE architecture, complete native DLL set,
         # signed driver component hashes and portable-vs-installer identity.
         original = source/"apps/desktop/scripts/windows"/f"crossdesk-win-x64-portable-{VERSION}.zip"
-        binary = output/("NetherDesk-win-x64-integrated-dev.zip" if info.get("integrated_profiles") else "NetherDesk-win-x64-input-recovery-dev.zip" if info.get("input_recovery") else "NetherDesk-win-x64-padding-trace-dev.zip" if info.get("padding_trace") else "NetherDesk-win-x64-low-bandwidth-office-dev.zip" if info.get("low_bandwidth_office") else "NetherDesk-win-x64-service-hardening-dev.zip" if info.get("service_hardening") else "NetherDesk-win-x64-dev.zip")
+        binary = output/("NetherDesk-win-x64-workstation-dev.zip" if info.get("workstation") else "NetherDesk-win-x64-integrated-dev.zip" if info.get("integrated_profiles") else "NetherDesk-win-x64-input-recovery-dev.zip" if info.get("input_recovery") else "NetherDesk-win-x64-padding-trace-dev.zip" if info.get("padding_trace") else "NetherDesk-win-x64-low-bandwidth-office-dev.zip" if info.get("low_bandwidth_office") else "NetherDesk-win-x64-service-hardening-dev.zip" if info.get("service_hardening") else "NetherDesk-win-x64-dev.zip")
         required={"crossdesk.exe","slint_cpp.dll","wgc_plugin.dll","crossdesk_service.exe",
                   "crossdesk_session_helper.exe","crossdesk_privacy_cursor_helper.exe","crossdesk_privacy_window.dll",
                   "vdd/license.txt"}
@@ -93,6 +103,18 @@ def package(source, output, platform):
             dst.write(source/"deps/submodules/minirtc/THIRD_PARTY_NOTICES.md","MiniRTC-THIRD-PARTY-NOTICES.md")
             dst.write(OVERLAY/"netherdesk/TRY_DEV.md","TRY_DEV.md")
             dst.write(OVERLAY/"netherdesk/host-check.html","host-check.html")
+            if info.get("workstation"):
+                mode_directory = Path(os.environ["NETHERDESK_MODE_OUTPUT"])
+                modes = mode_directory/"NetherDesk-Modes.exe"
+                pin = info["native_auto_menu"]
+                if pe_arch(modes.read_bytes()) != 0x8664 or hashlib.sha256(modes.read_bytes()).hexdigest() != pin["launcher_sha256"]:
+                    raise ValueError("Unexpected native menu output")
+                if hashlib.sha256(src.read(have["crossdesk.exe"])).hexdigest() != pin["target_crossdesk_sha256"]:
+                    raise ValueError("Native menu not pinned to zipped client")
+                dst.write(modes, "NetherDesk-Modes.exe")
+                dst.write(mode_directory/"MODE-LAUNCHER-PIN.json","MODE-LAUNCHER-PIN.json")
+                for name in ("WORKSTATION_INCREMENT.md", "FILE_DROP.md", "GAME_TOUCH.md"):
+                    dst.write(OVERLAY/"netherdesk"/name,name)
             if info.get("private_turn"):
                 dst.write(OVERLAY/"netherdesk/PRIVATE_TURN.md","PRIVATE_TURN.md")
                 dst.write(OVERLAY/"netherdesk/Start-PrivateTurn.ps1","Start-PrivateTurn.ps1")
@@ -114,7 +136,7 @@ def package(source, output, platform):
                 dst.write(OVERLAY/"netherdesk/WAN_OFFICE.md","WAN_OFFICE.md")
     elif platform == "android":
         original = source/"apps/android/app/build/outputs/apk/debug/app-debug.apk"
-        binary = output/"NetherDesk-android-arm64-dev.apk"
+        binary = output/("NetherDesk-android-arm64-workstation-test.apk" if info.get("workstation") else "NetherDesk-android-arm64-dev.apk")
         with zipfile.ZipFile(original) as apk:
             actual=json.loads(apk.read("assets/NETHERDESK-SOURCE.json"))
             if actual != info: raise ValueError("APK missing exact matching downstream provenance")
@@ -126,6 +148,9 @@ def package(source, output, platform):
     else:
         raise ValueError("invalid target")
     (output/"NETHERDESK-SOURCE.json").write_bytes(json_bytes(info))
+    if info.get("workstation"):
+        for name in ("WORKSTATION_INCREMENT.md", "FILE_DROP.md", "GAME_TOUCH.md"):
+            copy2(OVERLAY/"netherdesk"/name, output/name)
     copy2(OVERLAY/"netherdesk/TRY_DEV.md", output/"TRY_DEV.md")
     copy2(OVERLAY/"netherdesk/host-check.html", output/"host-check.html")
     with binary.open("rb") as stream:

@@ -1,0 +1,313 @@
+name: NetherDesk unified workstation file and game developer build
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/workstation-game-file]
+    paths:
+      - '.github/workflows/build-integrated-workstation.yml'
+      - 'netherdesk/**'
+permissions:
+  contents: read
+concurrency:
+  group: netherdesk-workstation-game-file-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  XMAKE_MIN: "3.1.1"
+  CUDA_VERSION: "12.6.3"
+  CROSSDESK_VERSION: "1.7.14-1"
+  CROSSDESK_RELEASE_BUILD: "NO"
+jobs:
+  policy:
+    name: Prior media/security regression and new game/file policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: |
+          python netherdesk/materialize_workstation.py source --platform windows
+          c++ -std=c++17 -pthread -O2 -Wall -Wextra -Werror -Isource/apps/desktop/src/platform/windows/service netherdesk/tests/service_policy.cpp -o service-policy
+          ./service-policy
+          c++ -std=c++20 -O2 -pthread -Wall -Wextra -Wno-missing-field-initializers -Isource/libs/wire/include -Isource/apps/desktop/src/gui/features/input -Isource/apps/desktop/src/platform/windows/service netherdesk/tests/input_recovery_test.cpp source/apps/desktop/src/gui/features/input/remote_input_dispatcher.cpp -o input-recovery-test
+          ./input-recovery-test
+          PYTHONPATH=netherdesk python netherdesk/tests/summarize_input_log_test.py
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Isource/deps/submodules/minirtc/src/transport -Isource/deps/submodules/minirtc/src/media/resolution_adapter netherdesk/tests/low_bandwidth_guard.cpp -o low-bandwidth
+          ./low-bandwidth
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Isource/deps/submodules/minirtc/src/transport netherdesk/tests/office_relay.cpp -o office-test
+          ./office-test
+          mkdir -p fixture/nlohmann
+          curl --fail --location --silent --show-error --max-time 120 https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp -o fixture/nlohmann/json.hpp
+          echo '9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6  fixture/nlohmann/json.hpp' | sha256sum -c -
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Ifixture -Isource/deps/submodules/minirtc/src/ice -Isource/deps/submodules/minirtc/src/api netherdesk/tests/private_turn.cpp -o private-turn
+          ./private-turn
+          python netherdesk/pacer-lab/build_loop.py source/deps/submodules/minirtc --trace
+          python netherdesk/pacer-lab/run_loop.py --quick
+      - name: File drop and published local receipt fixtures
+        run: |
+          python netherdesk/tests/file-drop/drop_queue_test.py source
+          g++ -std=c++20 -O2 -Isource/libs/controller/include -Isource/libs/wire/include netherdesk/tests/file-drop/receive_receipt_test.cpp source/libs/wire/src/file_transfer.cpp -o "$RUNNER_TEMP/receipt-test"
+          "$RUNNER_TEMP/receipt-test" "$RUNNER_TEMP"
+  windows:
+    name: Windows x64 full developer build (isolated profiles and prior hardening)
+    needs: policy
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      XMAKE_GLOBALDIR: D:\xmake_netherdesk
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - name: Materialize full locked desktop source
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          python netherdesk/materialize_workstation.py source --platform windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile and run benign Windows security fixtures
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /DUNICODE /D_UNICODE /I source\apps\desktop\src\platform\windows\service netherdesk\tests\service_security_windows.cpp advapi32.lib wtsapi32.lib ole32.lib /Fe:service-security-fixture.exe
+          if errorlevel 1 exit /b 1
+          service-security-fixture.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /I source\apps\desktop\src\platform\windows\service netherdesk\tests\service_policy.cpp /Fe:service-policy.exe
+          if errorlevel 1 exit /b 1
+          service-policy.exe
+          if errorlevel 1 exit /b 1
+      - name: Native Windows benign input recovery regression
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++20 /W4 /I source\libs\wire\include /I source\apps\desktop\src\gui\features\input /I source\apps\desktop\src\platform\windows\service netherdesk\tests\input_recovery_test.cpp source\apps\desktop\src\gui\features\input\remote_input_dispatcher.cpp /Fe:input-recovery-test.exe
+          if errorlevel 1 exit /b 1
+          input-recovery-test.exe
+          if errorlevel 1 exit /b 1
+      - name: Native Windows real receive receipt and no-overwrite fixture
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++20 /W4 /I source\libs\wire\include /I source\libs\controller\include netherdesk\tests\file-drop\receive_receipt_test.cpp source\libs\wire\src\file_transfer.cpp /Fe:receipt-test.exe
+          if errorlevel 1 exit /b 1
+          mkdir "%RUNNER_TEMP%\receipt-verify"
+          receipt-test.exe "%RUNNER_TEMP%\receipt-verify"
+          if errorlevel 1 exit /b 1
+      - name: Native Windows low bandwidth guard test
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /I source\deps\submodules\minirtc\src\transport /I source\deps\submodules\minirtc\src\media\resolution_adapter netherdesk\tests\low_bandwidth_guard.cpp /Fe:low-bandwidth.exe
+          if errorlevel 1 exit /b 1
+          low-bandwidth.exe
+          if errorlevel 1 exit /b 1
+      - name: Native Windows synthetic credential fixture
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 /DUNICODE /D_UNICODE /I source\apps\desktop\src\config_center /I source\deps\submodules\minirtc\src\api netherdesk\tests\private_turn_windows.cpp advapi32.lib ole32.lib /Fe:private-turn-credentials.exe
+          if errorlevel 1 exit /b 1
+          private-turn-credentials.exe
+          if errorlevel 1 exit /b 1
+      - name: Validate isolated profiles via Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          & .\netherdesk\tests\profile_test.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a # v1.2.5
+        with:
+          xmake-version: ${{ env.XMAKE_MIN }}
+          actions-cache-folder: ${{ runner.temp }}/netherdesk-xmake
+          actions-cache-key: netherdesk-windows-2022-xmake-3.1.1
+      - name: Install AMD AMF headers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a # v1.4.35
+          path: source/build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+      - name: Prepare CUDA SDK (NVENC and NVDEC enabled, like upstream x64)
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake create cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location cuda
+          xmake g --theme=plain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake require -vy '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = xmake require --info '--extra={system=false}' "cuda $env:CUDA_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+          if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
+          $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+          if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers" }
+          "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          Pop-Location
+      - name: Build portable x64 with AMF, WMF and NVCodec
+        shell: pwsh
+        working-directory: source
+        run: |
+          xmake --version
+          $amf = Join-Path (Get-Location) "build\amf-sdk"
+          xmake f -v -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:CROSSDESK_VERSION" --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amf" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:CROSSDESK_VERSION -Arch x64 -Portable
+      - name: Build ordinary-user native menu pinned to this exact portable client
+        shell: pwsh
+        run: |
+          python netherdesk/compile_merged_modes.py --source source --output "$env:RUNNER_TEMP\workstation-modes"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "NETHERDESK_MODE_OUTPUT=$env:RUNNER_TEMP\workstation-modes" >> $env:GITHUB_ENV
+      - name: Test exact Auto policy via benign ordinary-user executable fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          . .\netherdesk\NetherDesk-Profile.ps1
+          $expected=foreach($mode in @('Baseline','Office','TightQueue','WeakLink')){
+            foreach($trace in @($false,$true)){
+              $profile=New-NetherDeskProfile -Mode $mode -Route Auto -Trace:$trace
+              $map=@($profile.Environment.GetEnumerator() | Sort-Object Key | ForEach-Object {"$($_.Key)=$($_.Value)"}) -join ';'
+              "$mode`t$([int]$trace)`t$map"
+            }
+          }
+          $folder=Join-Path $env:SystemDrive ('\NDLaunchCI-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          $account='ndmode'+[Guid]::NewGuid().ToString('N').Substring(0,7)
+          $secret='A!7'+[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')
+          $localPassword=ConvertTo-SecureString $secret -AsPlainText -Force
+          $u=New-LocalUser -Name $account -Password $localPassword -Description 'Disposable benign launcher fixture'
+          try {
+            $users=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            if(!(@(Get-LocalGroupMember -SID $users|Where-Object {$_.SID -eq $u.SID}).Count)){Add-LocalGroupMember -SID $users -Member $u}
+            $acl=Get-Acl -LiteralPath $folder
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($u.SID,[System.Security.AccessControl.FileSystemRights]::Modify,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+            Set-Acl -LiteralPath $folder -AclObject $acl
+            foreach($file in @('NetherDesk-Modes.exe','mode-fixture.exe','profile-stub.exe')) {
+              Copy-Item -LiteralPath (Join-Path $env:NETHERDESK_MODE_OUTPUT $file) -Destination $folder
+            }
+            $expected|Set-Content -Encoding ASCII -LiteralPath (Join-Path $folder 'profiles.expected.tsv')
+            $cred=[pscredential]::new(('.\'+$account),$localPassword)
+            $stdout=Join-Path $env:RUNNER_TEMP 'ndmode-stdout.txt'
+            $stderr=Join-Path $env:RUNNER_TEMP 'ndmode-stderr.txt'
+            $p=Start-Process -FilePath (Join-Path $folder 'mode-fixture.exe') -WorkingDirectory $folder -Credential $cred -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            Get-Content -LiteralPath $stdout
+            Get-Content -LiteralPath $stderr
+            if($p.ExitCode -ne 0){throw 'Ordinary-user benign launcher fixture failed.'}
+          } finally {
+            Remove-LocalUser -Name $account -ErrorAction SilentlyContinue
+            $secret=$null
+          }
+      - name: Package verified Windows output and corresponding source information
+        shell: pwsh
+        run: python netherdesk/package_dev.py windows --source source --output dist-windows
+      - name: Upload test artifact (no Release, installer or signing)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: NetherDesk-win-x64-workstation-${{ github.sha }}
+          path: dist-windows/
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android arm64 unified game and file controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config autoconf automake libtool nasm nlohmann-json3-dev
+          python -m pip install setuptools wheel
+      - name: Materialize exact Android game-touch source
+        run: python netherdesk/materialize_workstation.py source --platform android
+      - name: Test keyboard redirection, workstation policy, keyboard and LAN diagnostics
+        shell: bash
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Isource/libs/controller/include netherdesk/tests/lan_failure.cpp -o "$RUNNER_TEMP/lan-failure"
+          "$RUNNER_TEMP/lan-failure"
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/lan-java" source/apps/android/app/src/main/java/cn/crossdesk/mobile/LanFailureDiagnostics.java netherdesk/tests/LanFailureDiagnosticsTest.java
+          java -cp "$RUNNER_TEMP/lan-java" cn.crossdesk.mobile.LanFailureDiagnosticsTest
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/key-java" source/apps/android/app/src/main/java/cn/crossdesk/mobile/AltTabClaim.java source/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteAltTabChord.java netherdesk/tests/KeyboardShortcutCaptureTest.java
+          java -cp "$RUNNER_TEMP/key-java" cn.crossdesk.mobile.KeyboardShortcutCaptureTest
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/workstation-java" source/apps/android/app/src/main/java/cn/crossdesk/mobile/WorkstationPolicy.java netherdesk/tests/WorkstationPolicyTest.java
+          java -cp "$RUNNER_TEMP/workstation-java" cn.crossdesk.mobile.WorkstationPolicyTest
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/redirect-java" source/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutPolicy.java source/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteShortcutLease.java netherdesk/tests/KeyboardRedirectionTest.java
+          java -cp "$RUNNER_TEMP/redirect-java" cn.crossdesk.mobile.KeyboardRedirectionTest
+      - name: Test game presets, input ownership, directions, lifecycle policy
+        shell: bash
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -Isource/libs/controller/include -Isource/libs/wire/include netherdesk/tests/game_touch.cpp -o "$RUNNER_TEMP/game-touch"
+          "$RUNNER_TEMP/game-touch"
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Isource/libs/controller/include netherdesk/tests/game_touch_layout.cpp source/libs/controller/src/mobile_game_layout.cpp -o "$RUNNER_TEMP/game-touch-layout"
+          "$RUNNER_TEMP/game-touch-layout"
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/game-java" source/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteGameStick.java netherdesk/tests/RemoteGameStickTest.java
+          java -cp "$RUNNER_TEMP/game-java" cn.crossdesk.mobile.RemoteGameStickTest
+      - name: File drop and queue policy on actual mobile source
+        run: python netherdesk/tests/file-drop/drop_queue_test.py source
+      - name: Setup SDK, Build Tools and NDK (exact upstream versions)
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          cmdline-tools-version: '15859902'
+          log-accepted-android-sdk-licenses: false
+          packages: 'platform-tools platforms;android-36.1 build-tools;36.0.0 ndk;28.2.13676358'
+      - name: Setup Xmake
+        uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a # v1.2.5
+        with:
+          xmake-version: ${{ env.XMAKE_MIN }}
+          actions-cache-folder: ${{ runner.temp }}/netherdesk-xmake
+          actions-cache-key: netherdesk-ubuntu-24.04-android-xmake-3.1.1
+      - name: Embed exact downstream source URL and license notice
+        run: python netherdesk/package_dev.py android-source --source source
+      - name: Java and resource preflight (no native compilation)
+        working-directory: source/apps/android
+        run: ./gradlew --no-daemon -PcrossdeskVersionName="$CROSSDESK_VERSION" :app:compileDebugJavaWithJavac -x :app:buildMiniRtc
+      - name: Compile Android APK (Debug uses optimized native library)
+        working-directory: source/apps/android
+        shell: bash
+        run: |
+          ./gradlew --no-daemon --stacktrace -PcrossdeskVersionName="$CROSSDESK_VERSION" :app:assembleDebug
+          python3 -B test/verify_apk.py app/build/outputs/apk/debug/app-debug.apk \
+            --aapt2 "$ANDROID_HOME/build-tools/36.0.0/aapt2" \
+            --version-name "$CROSSDESK_VERSION" --version-code 18 --package-name cn.crossdesk.mobile.netherdeskworkgame
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk
+          python3 -B test/run_native.py
+      - name: Collect verified APK and corresponding source information
+        run: python netherdesk/package_dev.py android --source source --output dist-android
+      - name: Upload debug-signed APK (not an official app upgrade)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: NetherDesk-android-arm64-workstation-${{ github.sha }}
+          path: dist-android/
+          if-no-files-found: error
+          retention-days: 14
