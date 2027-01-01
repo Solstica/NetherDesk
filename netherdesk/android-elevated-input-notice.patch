@@ -1,0 +1,116 @@
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
+@@ -331,6 +331,7 @@
+     float cursorX, cursorY;
+     private int touchDisplay;
+     final RemotePrivacyScreen privacyScreen = new RemotePrivacyScreen();
++    final RemoteElevatedInputNotice elevatedInputNotice = new RemoteElevatedInputNotice();
+     private int signalState;
+     private volatile long signalGeneration;
+     private boolean presenceRequested;
+@@ -690,7 +691,12 @@
+                             listener.privacyChanged();
+                         } else if(event.optInt("type",-1)==5){
+                             JSONObject service=event.optJSONObject("service_status");
+-                            privacyScreen.setInteractiveStage(service==null?"":service.optString("interactive_stage",""));
++                            String stage=service==null?"":service.optString("interactive_stage","");
++                            privacyScreen.setInteractiveStage(stage);
++                            elevatedInputNotice.observe(connected && !remote.isEmpty(),
++                                    service==null?null:service.opt("available"), stage,
++                                    service==null?null:service.opt("elevated_input_blocked"),
++                                    android.os.SystemClock.elapsedRealtime());
+                             listener.privacyChanged();
+                         }
+                         listener.data(event);
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+@@ -1073,7 +1073,7 @@
+             public void viewOnlyChanged(boolean viewOnly) {
+                 if (viewOnly) stopKeyboardRedirect();
+                 updateClipboardFocus();
+-                if (!viewOnly) scheduleDisplayFollow();
++                if (!viewOnly) { scheduleDisplayFollow(); maybeShowElevatedInputNotice(); }
+             }
+             public void videoSettings(int field, int value) {
+                 if (field < 0 || field > 2) return;
+@@ -1751,6 +1751,17 @@
+     @Override public void controlFeedback(String message){
+         toast(message);
+     }
++    private void maybeShowElevatedInputNotice() {
++        NativeSession current = session;
++        if (current == null || current.isClosed()) return;
++        boolean eligible = acceptsRemoteKeys() && hasNetworkConsent() && "windows".equals(hostPlatform);
++        if (current.elevatedInputNotice.take(eligible, android.os.SystemClock.elapsedRealtime())) {
++            Toast.makeText(this, L10n.isChinese()
++                    ? "远端管理员窗口可能限制键鼠，请在电脑本地切回普通权限窗口。"
++                    : "Windows may block input to an elevated window. Return to a regular window locally.",
++                    Toast.LENGTH_LONG).show();
++        }
++    }
+     private void updateClipboardFocus() {
+         if (session == null) return;
+         boolean focused = hasWindowFocus() || (clipboardDialog != null &&
+@@ -2085,6 +2096,7 @@
+         if(message.optInt("type",-1)==5){
+             JSONObject service=message.optJSONObject("service_status");
+             remoteServiceAvailable=service!=null&&service.optBoolean("available",false);
++            maybeShowElevatedInputNotice();
+             boolean available = session.privacyScreen.isUserDesktop();
+             if (available != displayResolutions.desktopAvailable) {
+                 displayResolutions.desktopAvailable = available;
+@@ -2102,6 +2114,7 @@
+             wakeOffer = info.optJSONObject("wake_on_lan");
+             if (ready) history.wakeProfile(serverKey(), connectedRemote, wakeOffer, true);
+             if(controls!=null)controls.setHostPlatform(hostPlatform);
++            maybeShowElevatedInputNotice();
+             syncKeyboardCapture();
+             if(video!=null)video.refreshCursorVisibility();
+             if(controls!=null)controls.refreshTouchCapability();
+@@ -2663,7 +2676,7 @@
+         super.onPictureInPictureUiStateChanged(state);
+         if(android.os.Build.VERSION.SDK_INT>=35&&state.isTransitioningToPip())setPictureInPictureUi(true);
+     }
+-    @Override protected void onResume(){super.onResume();resumed=true;verifySignaling();privacyChanged();if(!isInPictureInPictureMode())enteredPictureInPicture=false;setPictureInPictureUi(isInPictureInPictureMode());updatePictureInPicture();if(ready&&!canUsePictureInPicture())prepareBackgroundSession(true);if(backgroundSession!=null)requestBackgroundNotifications();}
++    @Override protected void onResume(){super.onResume();resumed=true;verifySignaling();privacyChanged();maybeShowElevatedInputNotice();if(!isInPictureInPictureMode())enteredPictureInPicture=false;setPictureInPictureUi(isInPictureInPictureMode());updatePictureInPicture();if(ready&&!canUsePictureInPicture())prepareBackgroundSession(true);if(backgroundSession!=null)requestBackgroundNotifications();}
+     // onStart marks a new visit; focus/resume callbacks must not reopen a refused notice.
+     @Override protected void onPause(){resumed=false;stopKeyboardRedirect();if(session!=null)session.cancelTextFocus();updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
+     @Override protected void onStart(){super.onStart();foreground=true;restoreBackgroundSession();appUpdates.setEnabled(hasNetworkConsent());if(!skipThemeConsent&&!hasNetworkConsent())consent(this::renderSignaling);skipThemeConsent=false;ensureSignaling();showConnectionMessage();}
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteElevatedInputNotice.java
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package cn.crossdesk.mobile;
++
++/** Main-thread, per NativeSession. Recognition only, no input permission changes. */
++final class RemoteElevatedInputNotice {
++    private static final long MAX_AGE_MS = 3000;
++    private boolean blocked, shown;
++    private long updated = -1;
++
++    void observe(boolean connected, Object available, String stage, Object elevatedBlocked, long now) {
++        // Current locked Windows host emits an explicit Boolean true only on
++        // the ordinary user desktop. An absent field is normal on older hosts.
++        if (!connected || !Boolean.FALSE.equals(available) ||
++                !"user-desktop".equals(stage) || !Boolean.TRUE.equals(elevatedBlocked) || now < 0) {
++            reset();
++            return;
++        }
++        if (!blocked || now < updated || now - updated > MAX_AGE_MS) shown = false;
++        blocked = true;
++        updated = now;
++    }
++    void reset() {
++        blocked = shown = false;
++        updated = -1;
++    }
++    boolean take(boolean eligible, long now) {
++        if (!blocked || now < updated || now - updated > MAX_AGE_MS) {
++            reset();
++            return false;
++        }
++        if (!eligible || shown) return false;
++        shown = true;
++        return true;
++    }
++}

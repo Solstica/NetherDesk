@@ -1,0 +1,26 @@
+name: Android elevated input notice source test
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/android-elevated-input-notice]
+    paths:
+      - '.github/workflows/build-elevated-input-notice-test.yml'
+      - 'netherdesk/android-elevated-input-notice.patch'
+      - 'netherdesk/tests/ElevatedInputNoticeTest.java'
+permissions:
+  contents: read
+jobs:
+  source-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Apply experimental notice to locked Android source and run pure Java test
+        run: |
+          python netherdesk/bootstrap.py source --keyboard-redirection
+          git -C source apply --check ../netherdesk/android-elevated-input-notice.patch
+          git -C source apply --index ../netherdesk/android-elevated-input-notice.patch
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/notice-java" source/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteElevatedInputNotice.java netherdesk/tests/ElevatedInputNoticeTest.java
+          java -cp "$RUNNER_TEMP/notice-java" cn.crossdesk.mobile.ElevatedInputNoticeTest
