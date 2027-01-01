@@ -1,0 +1,91 @@
+name: NetherDesk standalone Auto media launcher
+on:
+  push:
+    branches: [experiment/native-profile-launcher]
+    paths:
+      - 'netherdesk/mode-launcher/**'
+      - '.github/workflows/native-mode-launcher.yml'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Build x64 asInvoker .NET launcher and independent benign fixtures
+        shell: cmd
+        run: |
+          mkdir dist
+          set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:MenuProgram /r:System.ServiceProcess.dll /win32manifest:netherdesk\mode-launcher\asInvoker.manifest /out:dist\NetherDesk-Modes.exe netherdesk\mode-launcher\ModeLauncher.cs
+          if errorlevel 1 exit /b 1
+          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:LauncherFixture /r:System.ServiceProcess.dll /win32manifest:netherdesk\mode-launcher\asInvoker.manifest /out:mode-fixture.exe netherdesk\mode-launcher\ModeLauncher.cs netherdesk\mode-launcher\Fixture.cs
+          if errorlevel 1 exit /b 1
+          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:Stub /win32manifest:netherdesk\mode-launcher\asInvoker.manifest /out:profile-stub.exe netherdesk\mode-launcher\Stub.cs
+          if errorlevel 1 exit /b 1
+      - name: Compare exact original PowerShell policy and actual ordinary-user benign child
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          . .\netherdesk\NetherDesk-Profile.ps1
+          $expected=foreach($mode in @('Baseline','Office','TightQueue','WeakLink')){
+            foreach($trace in @($false,$true)){
+              $profile=New-NetherDeskProfile -Mode $mode -Route Auto -Trace:$trace
+              $map=@($profile.Environment.GetEnumerator() | Sort-Object Key | ForEach-Object {"$($_.Key)=$($_.Value)"}) -join ';'
+              "$mode`t$([int]$trace)`t$map"
+            }
+          }
+          $expected|Set-Content -Encoding ASCII -LiteralPath .\profiles.expected.tsv
+          $folder=Join-Path $env:SystemDrive ('\NDLaunchCI-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          $account='ndmode'+[Guid]::NewGuid().ToString('N').Substring(0,7)
+          $secret='A!7'+[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')
+          $localPassword=ConvertTo-SecureString $secret -AsPlainText -Force
+          $u=New-LocalUser -Name $account -Password $localPassword -Description 'Disposable benign launcher fixture'
+          try {
+            $users=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            if(!(@(Get-LocalGroupMember -SID $users|Where-Object {$_.SID -eq $u.SID}).Count)){Add-LocalGroupMember -SID $users -Member $u}
+            $acl=Get-Acl -LiteralPath $folder
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($u.SID,[System.Security.AccessControl.FileSystemRights]::Modify,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+            Set-Acl -LiteralPath $folder -AclObject $acl
+            Copy-Item -LiteralPath @('.\dist\NetherDesk-Modes.exe','.\mode-fixture.exe','.\profile-stub.exe','.\profiles.expected.tsv') -Destination $folder
+            $cred=[pscredential]::new(('.\'+$account),$localPassword)
+            $stdout=Join-Path $env:RUNNER_TEMP 'ndmode-stdout.txt'
+            $stderr=Join-Path $env:RUNNER_TEMP 'ndmode-stderr.txt'
+            $p=Start-Process -FilePath (Join-Path $folder 'mode-fixture.exe') -WorkingDirectory $folder -Credential $cred -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            Get-Content -LiteralPath $stdout
+            Get-Content -LiteralPath $stderr
+            if($p.ExitCode -ne 0){throw 'Ordinary-user benign launcher fixture failed.'}
+          } finally {
+            Remove-LocalUser -Name $account -ErrorAction SilentlyContinue
+            $secret=$null
+          }
+      - name: Record pinned source and artifact hash
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $hash=(Get-FileHash -LiteralPath .\dist\NetherDesk-Modes.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  NetherDesk-Modes.exe" | Set-Content -Encoding ASCII -LiteralPath .\dist\SHA256SUMS.txt
+          @{
+            kind='Unsigned standalone Auto-route integrated media launcher'
+            source_revision=$env:GITHUB_SHA
+            workflow_run=$env:GITHUB_RUN_ID
+            package_pin='7dfebd4f2d5858b5855be2b49f6c8905a7438f5d'
+            package_exe_sha256='f0022aba4cfb5e987ad5d708458ca496610f25e5eabcf8e22fdb9223944abfa9'
+            signing='unsigned asInvoker'
+            runtime='.NET Framework 4.x, x64'
+            route='Auto only, no private TURN or overlay setup'
+            verification='exact pinned PowerShell policy comparison and actual ordinary-user benign child, no real remote host'
+            independent_defender='NOT_TESTED'
+          } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath .\dist\NETHERDESK-SOURCE.json
+          Copy-Item -LiteralPath .\netherdesk\mode-launcher\README.md -Destination .\dist
+      - name: Upload small launcher after benign fixtures pass
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: NetherDesk-Auto-modes-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
