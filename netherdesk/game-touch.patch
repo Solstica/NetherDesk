@@ -1,0 +1,665 @@
+diff --git a/apps/android/app/build.gradle b/apps/android/app/build.gradle
+index 57333419..195db22c 100644
+--- a/apps/android/app/build.gradle
++++ b/apps/android/app/build.gradle
+@@ -26,7 +26,7 @@ android {
+     sourceSets.androidTest.java.srcDirs = ['../test/android/java']
+     sourceSets.androidTest.assets.srcDirs = ['../test/android/assets']
+     buildTypes {
+-        debug { applicationIdSuffix '.netherdeskredirect' }
++        debug { applicationIdSuffix '.netherdeskgametouch' }
+         release { minifyEnabled = false }
+     }
+     packaging.jniLibs.useLegacyPackaging = false
+diff --git a/apps/android/app/src/debug/AndroidManifest.xml b/apps/android/app/src/debug/AndroidManifest.xml
+index 30cb0711..8c779ff6 100644
+--- a/apps/android/app/src/debug/AndroidManifest.xml
++++ b/apps/android/app/src/debug/AndroidManifest.xml
+@@ -1,5 +1,5 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+-    <application android:label="NetherDesk Keyboard Redirect Test" tools:replace="android:label">
++    <application android:label="NetherDesk Game Touch Test" tools:replace="android:label">
+         <service android:name=".RemoteShortcutCaptureService" android:exported="true"
+             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+             android:label="@string/netherdesk_shortcut_service_label">
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java
+index 0c2b023c..ac32ce3e 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java
+@@ -45,7 +45,9 @@ final class GamePadView extends FrameLayout {
+     private final List<Control> controls = new ArrayList<>();
+     private final List<String> names = new ArrayList<>();
+     private int active, directions, minSize, maxSize, selectedId;
++    private int deadZone = 25, stickMode = 8;
+     private boolean editing, canCopy;
++    private static String gameText(String zh, String en) { return L10n.isChinese() ? zh : en; }
+ 
+     private static final class Control {
+         final int id, key, size;
+@@ -105,7 +107,11 @@ final class GamePadView extends FrameLayout {
+         Button b = new Button(getContext());
+         b.setText(text);
+         b.setTextColor(Color.WHITE);
+-        b.setBackgroundColor(0xb0404448);
++        android.graphics.drawable.GradientDrawable chrome = new android.graphics.drawable.GradientDrawable();
++        chrome.setColor(0xB0404448);
++        chrome.setCornerRadius(dp(12));
++        chrome.setStroke(dp(1), 0x66FFFFFF);
++        b.setBackground(chrome);
+         b.setMinWidth(dp(44));
+         b.setMinimumWidth(dp(44));
+         b.setPadding(dp(8), 0, dp(8), 0);
+@@ -149,6 +155,8 @@ final class GamePadView extends FrameLayout {
+         if (controlWidth() <= 0 || controlHeight() <= 0) return;
+         float left = controlInsets.left / density, top = controlInsets.top / density;
+         try {
++            // Editing, changing profiles and resize cannot leave old held-slot IDs live.
++            if (!editing) pad.release();
+             String saved = prefs.getString("layouts_v1", "");
+             JSONObject q = new JSONObject()
+                                .put("saved", saved)
+@@ -163,7 +171,10 @@ final class GamePadView extends FrameLayout {
+                                .put("w", controlWidth() / density)
+                                .put("h", controlHeight() / density)
+                                .put("first", prefs.getInt("action0", 32))
+-                               .put("second", prefs.getInt("action1", 82));
++                               .put("second", prefs.getInt("action1", 82))
++                               .put("game_presets", true)
++                               .put("deadZone", op.equals("stickOptions") ? id : deadZone)
++                               .put("stickMode", op.equals("stickOptions") ? key : stickMode);
+             JSONObject scene =
+                 new JSONObject(NativeSession.gameLayout(q.toString().getBytes(StandardCharsets.UTF_8)));
+             String next = scene.getString("saved");
+@@ -180,13 +191,15 @@ final class GamePadView extends FrameLayout {
+             minSize = scene.getInt("minSize");
+             maxSize = scene.getInt("maxSize");
+             canCopy = scene.getBoolean("canCopy");
++            deadZone = scene.optInt("deadZone", 25);
++            stickMode = scene.optInt("stickMode", 8);
+             names.clear();
+             JSONArray titles = scene.getJSONArray("names");
+             for (int i = 0; i < titles.length(); i++) names.add(titles.getString(i));
+             JSONArray dirs = scene.getJSONArray("dirs");
+             directions = 0;
+             for (int i = 0; i < 4; i++) directions |= dirs.getInt(i) << (8 * i);
+-            if (op.equals("select") || op.equals("copy") || op.equals("deleteProfile") || op.equals("remove")) {
++            if (op.equals("select") || op.equals("copy") || op.equals("deleteProfile") || op.equals("remove") || op.equals("preset")) {
+                 selectedId = 0;
+                 pad.clearGesture();
+             }
+@@ -198,7 +211,9 @@ final class GamePadView extends FrameLayout {
+             updateTools();
+             pad.invalidate();
+         } catch (JSONException error) {
+-            throw new IllegalStateException("Invalid game layout", error);
++            // Never crash the session or overwrite the saved layout on a malformed scene.
++            pad.release();
++            Toast.makeText(getContext(), gameText("游戏布局读取失败，请退出游戏模式重试", "Game layout unavailable; exit game mode and retry"), Toast.LENGTH_SHORT).show();
+         }
+     }
+     private void change(String op, int id, int key) {
+@@ -210,6 +225,7 @@ final class GamePadView extends FrameLayout {
+         return keys.getOrDefault(k, "");
+     }
+     private void chooseProfile() {
++        if (names.isEmpty()) return;
+         List<String> rows = new ArrayList<>(names);
+         rows.set(active, "✓ " + rows.get(active));
+         if (canCopy)
+@@ -217,11 +233,19 @@ final class GamePadView extends FrameLayout {
+         rows.add(L10n.tr("重命名"));
+         if (names.size() > 1)
+             rows.add(L10n.tr("删除"));
++        final int minecraftIndex = rows.size();
++        rows.add(gameText("使用 Minecraft (Java) 预设", "Minecraft (Java) preset"));
++        final int celesteIndex = rows.size();
++        rows.add(gameText("使用 蔚蓝 Celeste 预设", "Celeste preset"));
+         new AlertDialog.Builder(getContext())
+             .setTitle(L10n.tr("布局方案"))
+             .setItems(rows.toArray(new String[0]),
+                 (d, i) -> {
+-                    if (i < names.size())
++                    if (i == minecraftIndex || i == celesteIndex) {
++                        if (!canCopy && !names.contains(i == minecraftIndex ? "Minecraft (Java)" : "Celeste"))
++                            Toast.makeText(getContext(), gameText("布局已满，请先删除一个不用的布局", "Layout library is full; remove an unused layout first"), Toast.LENGTH_SHORT).show();
++                        else change("preset", i == minecraftIndex ? 1 : 2, 0);
++                    } else if (i < names.size())
+                         change("select", i, 0);
+                     else if (canCopy && i == names.size())
+                         nameProfile(true);
+@@ -296,17 +320,49 @@ final class GamePadView extends FrameLayout {
+     private void editControl(Control c) {
+         AlertDialog.Builder menu;
+         if (c.id == STICK) {
+-            String[] labels = new String[4];
++            String[] labels = new String[5];
+             for (int i = 0; i < 4; i++)
+                 labels[i] = ARROWS[i] + "   " + keyName((directions >>> (8 * i)) & 255);
++            labels[4] = gameText("摇杆方向 / 死区", "Directions / dead zone") + " · " + stickMode + " / " + deadZone + "%";
+             menu = new AlertDialog.Builder(getContext()).setTitle(L10n.tr("方向摇杆"))
+                        .setNegativeButton(L10n.tr("删除"), (d, i) -> change("remove", STICK, 0))
+-                       .setItems(labels, (d, i) -> keyDialog("direction", i).show());
++                       .setItems(labels, (d, i) -> { if (i == 4) stickOptionsDialog(); else keyDialog("direction", i).show(); });
+         } else {
+             menu = keyDialog("bind", c.id);
+         }
+         menu.setNeutralButton(L10n.tr("调整大小") + " · " + c.size + "%", (d, i) -> resizeControl(c)).show();
+     }
++    private void stickOptionsDialog() {
++        LinearLayout panel = new LinearLayout(getContext());
++        panel.setOrientation(LinearLayout.VERTICAL);
++        panel.setPadding(dp(20), dp(10), dp(20), 0);
++        android.widget.RadioGroup modes = new android.widget.RadioGroup(getContext());
++        modes.setOrientation(LinearLayout.HORIZONTAL);
++        android.widget.RadioButton four = new android.widget.RadioButton(getContext());
++        android.widget.RadioButton eight = new android.widget.RadioButton(getContext());
++        four.setId(View.generateViewId()); eight.setId(View.generateViewId());
++        four.setText(gameText("四方向", "4 directions")); eight.setText(gameText("八方向", "8 directions"));
++        modes.addView(four); modes.addView(eight); modes.check(stickMode == 4 ? four.getId() : eight.getId());
++        panel.addView(modes);
++        android.widget.TextView caption = new android.widget.TextView(getContext());
++        caption.setText(gameText("死区", "Dead zone") + " · " + deadZone + "%");
++        panel.addView(caption);
++        android.widget.SeekBar range = new android.widget.SeekBar(getContext());
++        range.setMax(40); range.setProgress(deadZone - 10);
++        range.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
++            public void onProgressChanged(android.widget.SeekBar bar, int value, boolean fromUser) {
++                caption.setText(gameText("死区", "Dead zone") + " · " + (10+value) + "%");
++            }
++            public void onStartTrackingTouch(android.widget.SeekBar bar) {}
++            public void onStopTrackingTouch(android.widget.SeekBar bar) {}
++        });
++        panel.addView(range);
++        new AlertDialog.Builder(getContext()).setTitle(gameText("摇杆设置", "Joystick settings")).setView(panel)
++            .setNegativeButton(L10n.tr("取消"), null)
++            .setPositiveButton(L10n.tr("保存"), (d,i) -> change("stickOptions", range.getProgress()+10,
++                    modes.getCheckedRadioButtonId() == four.getId() ? 4 : 8))
++            .show();
++    }
+     private void resizeControl(Control c) {
+         EditText input = new EditText(getContext());
+         input.setInputType(InputType.TYPE_CLASS_NUMBER);
+@@ -329,8 +385,11 @@ final class GamePadView extends FrameLayout {
+         }));
+         dialog.show();
+     }
+-    void release() {
+-        pad.release();
++    void release() { if (pad != null) pad.release(); }
++    boolean hasHeldControls() { return pad != null && pad.owners.size() != 0; }
++    @Override protected void onVisibilityChanged(View changedView, int visibility) {
++        super.onVisibilityChanged(changedView, visibility);
++        if (visibility != VISIBLE && pad != null && (hasHeldControls() || pad.dragFinger != -1)) release();
+     }
+     @Override
+     protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+@@ -370,6 +429,7 @@ final class GamePadView extends FrameLayout {
+         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+         final android.util.SparseArray<Contact> owners = new android.util.SparseArray<>();
+         float stickX, stickY, downX, downY, dragX, dragY, pinchSpan;
++        int stickMask;
+         Control drag;
+         int dragFinger = -1, pinchFinger = -1, pinchSize;
+         long lookTapBegan = -1;
+@@ -397,11 +457,14 @@ final class GamePadView extends FrameLayout {
+             if (c == null) return;
+             float travel = 46 * c.size / 100f;
+             float dx = (x - c.x) / travel, dy = (y - c.y) / travel, len = Math.max(1, (float) Math.hypot(dx, dy));
+-            if (stickX == dx / len && stickY == dy / len)
+-                return;
+             stickX = dx / len;
+             stickY = dy / len;
+-            session.gameInput(STICK, stickX, stickY, directions);
++            int next = RemoteGameStick.mask(dx, dy, deadZone, stickMode, stickMask);
++            if (next != stickMask) {
++                stickMask = next;
++                // Existing JNI and game transport use directional keyboard holds, not a new gamepad protocol.
++                session.gameInput(STICK, RemoteGameStick.x(next), RemoteGameStick.y(next), directions);
++            }
+         }
+         private void release() {
+             synthesizedWheel.reset();
+@@ -409,6 +472,7 @@ final class GamePadView extends FrameLayout {
+             owners.clear();
+             lookTapBegan = -1;
+             stickX = stickY = 0;
++            stickMask = 0;
+             clearGesture();
+             if (!editing) session.gameInput(0, 0, 0, 0);
+             invalidate();
+@@ -439,6 +503,7 @@ final class GamePadView extends FrameLayout {
+                 return true;
+             } else if (a == MotionEvent.ACTION_POINTER_DOWN && pinchFinger < 0) {
+                 int first = e.findPointerIndex(dragFinger);
++                if (first < 0) { clearGesture(); return true; }
+                 float x = e.getX(first) / density, y = e.getY(first) / density;
+                 float x2 = e.getX(idx) / density, y2 = e.getY(idx) / density;
+                 if (drag == null) drag = selectedControl();
+@@ -501,27 +566,34 @@ final class GamePadView extends FrameLayout {
+         @Override
+         public boolean onGenericMotionEvent(MotionEvent e) {
+             // Hover can reach the pad before a newly opened menu has been laid out.
++                if (!inputEnabled.getAsBoolean() && owners.size() != 0) release();
+             if (!editing && inputEnabled.getAsBoolean() && video.gameMouseEvent(e)) return true;
+             return super.onGenericMotionEvent(e);
+         }
+         @Override
+         public boolean onTouchEvent(MotionEvent e) {
+-            if (!inputEnabled.getAsBoolean()) return true;
++            if (e.getActionMasked() == MotionEvent.ACTION_CANCEL || !inputEnabled.getAsBoolean()) {
++                if (e.getActionMasked() == MotionEvent.ACTION_CANCEL || owners.size() != 0 || dragFinger != -1) release();
++                return true;
++            }
+             if (!editing && video.gameMouseEvent(e)) return true;
+             if (synthesizedWheel.onTouchEvent(e)) return true;
+             return handleTouchEvent(e);
+         }
+ 
+         private boolean handleTouchEvent(MotionEvent e) {
+-            int a = e.getActionMasked(), idx = e.getActionIndex(), finger = e.getPointerId(idx);
+-            if (a == MotionEvent.ACTION_CANCEL) {
++            int a = e.getActionMasked(), idx = e.getActionIndex();
++            if (a == MotionEvent.ACTION_CANCEL || idx < 0 || idx >= e.getPointerCount()) {
+                 release();
+                 return true;
+             }
++            int finger = e.getPointerId(idx);
+             if (editing)
+                 return editorTouch(e);
+             float x = e.getX(idx) / density, y = e.getY(idx) / density;
+             if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) {
++                // A new gesture is an independent ownership epoch even if an OEM dropped UP/CANCEL.
++                if (a == MotionEvent.ACTION_DOWN && owners.size() != 0) release();
+                 Control c = hit(x, y);
+                 // Both views fill the video area. A finger keeps its initial target until up.
+                 if (c == null && e.getToolType(idx) == MotionEvent.TOOL_TYPE_FINGER && video.handleNativeTouch(e))
+@@ -542,8 +614,7 @@ final class GamePadView extends FrameLayout {
+                 for (int i = 0; i < owners.size(); i++) {
+                     Contact prev = owners.valueAt(i);
+                     int id = owners.keyAt(i), p = e.findPointerIndex(prev.finger);
+-                    if (p < 0)
+-                        continue;
++                    if (p < 0) { release(); return true; }
+                     x = e.getX(p) / density;
+                     y = e.getY(p) / density;
+                     if (id == LOOK && lookTapBegan >= 0) {
+@@ -570,14 +641,18 @@ final class GamePadView extends FrameLayout {
+                         lookTapBegan = -1;
+                     }
+                     owners.removeAt(i);
+-                    if (id == STICK)
++                    if (id == STICK) {
+                         stickX = stickY = 0;
++                        stickMask = 0;
++                    }
+                     if (id != LOOK)
+                         session.gameInput(id, 0, 0, 0);
+                 } else {
+                     video.handleNativeTouch(e);
+                 }
+             }
++            // Final UP is also a safety net for any missing subpointer-up.
++            if (a == MotionEvent.ACTION_UP && owners.size() != 0) release();
+             invalidate();
+             return true;
+         }
+@@ -591,27 +666,50 @@ final class GamePadView extends FrameLayout {
+                 float r = c.radius * percent / c.size, scale = percent / 100f;
+                 float x = moved && c == drag ? dragX : c.x, y = moved && c == drag ? dragY : c.y;
+                 paint.setStyle(Paint.Style.FILL);
+-                paint.setColor(selected ? 0xe0202020 : owners.indexOfKey(c.id) >= 0 ? 0xbe335d79 : 0x88404448);
++                boolean pressed = owners.indexOfKey(c.id) >= 0;
++                // Glass-like low-obstruction shapes. No live video blur, bitmap capture,
++                // per-frame gradient allocation or GPU readback.
++                paint.setColor(selected ? 0x99303B48 : pressed ? 0x9DB6D9F3 : 0x45F4F7FF);
+                 canvas.drawCircle(x, y, r, paint);
++                paint.setColor(0x18FFFFFF);
++                canvas.drawCircle(x, y-r*.20f, r*.74f, paint);
+                 paint.setStyle(Paint.Style.STROKE);
++                paint.setStrokeWidth(3);
++                paint.setColor(0x65090C13);
++                canvas.drawCircle(x, y, r, paint);
+                 if (selected) {
+                     paint.setStrokeWidth(6);
+                     paint.setColor(Color.BLACK);
+                     canvas.drawCircle(x, y, r, paint);
+                 }
+-                paint.setStrokeWidth(selected ? 3 : 1);
+-                paint.setColor(selected ? 0xffffd341 : 0xbbffffff);
++                paint.setStrokeWidth(selected ? 3 : 1.4f);
++                paint.setColor(selected ? 0xffffd341 : pressed ? 0xffeafaff : 0xc0ffffff);
+                 canvas.drawCircle(x, y, r, paint);
++                paint.setStrokeWidth(1.5f);
++                paint.setColor(0x8CFFFFFF);
++                canvas.drawArc(x-r+3, y-r+3, x+r-3, y+r-3, 205, 120, false, paint);
+                 paint.setStyle(Paint.Style.FILL);
+                 if (c.id == STICK) {
+-                    paint.setColor(0xaaeeeeee);
+-                    canvas.drawCircle(x + stickX * 32 * scale, y + stickY * 32 * scale, 17 * scale, paint);
++                    float hx = x + stickX * 32 * scale, hy = y + stickY * 32 * scale;
++                    paint.setColor(0xB9EFF6FF);
++                    canvas.drawCircle(hx, hy, 17 * scale, paint);
++                    paint.setStyle(Paint.Style.STROKE);
++                    paint.setStrokeWidth(1.2f);
++                    paint.setColor(0xD0304554);
++                    canvas.drawCircle(hx, hy, 17 * scale, paint);
++                    paint.setStyle(Paint.Style.FILL);
+                 } else {
+                     String label = keyName(c.key);
+-                    paint.setColor(Color.WHITE);
+                     paint.setTextSize((label.length() > 6 ? 9 : 13) * scale);
+                     paint.setTextAlign(Paint.Align.CENTER);
+-                    canvas.drawText(label, x, y - (paint.ascent() + paint.descent()) / 2, paint);
++                    float baseline = y - (paint.ascent() + paint.descent()) / 2;
++                    paint.setStyle(Paint.Style.STROKE);
++                    paint.setStrokeWidth(2.2f * scale);
++                    paint.setColor(0xC0202730);
++                    canvas.drawText(label, x, baseline, paint);
++                    paint.setStyle(Paint.Style.FILL);
++                    paint.setColor(Color.WHITE);
++                    canvas.drawText(label, x, baseline, paint);
+                 }
+             }
+             Control c = editing ? selectedControl() : null;
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteGameStick.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteGameStick.java
+new file mode 100644
+index 00000000..a0fffc86
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteGameStick.java
+@@ -0,0 +1,29 @@
++package cn.crossdesk.mobile;
++
++/** Local digital-stick projection. Only real held keyboard directions go on the wire. */
++final class RemoteGameStick {
++    static final int UP=1, LEFT=2, DOWN=4, RIGHT=8;
++    private static final int[] FOUR = {RIGHT, DOWN, LEFT, UP};
++    private static final int[] EIGHT = {RIGHT, RIGHT|DOWN, DOWN, DOWN|LEFT, LEFT, LEFT|UP, UP, UP|RIGHT};
++    private RemoteGameStick() {}
++    static int mask(float dx, float dy, int deadZone, int mode, int previous) {
++        if (!Float.isFinite(dx) || !Float.isFinite(dy) || (mode != 4 && mode != 8)
++                || deadZone < 10 || deadZone > 50) return 0;
++        // Small radial hysteresis avoids chatter around the dead-zone boundary.
++        double threshold = (previous == 0 ? deadZone : deadZone - 4) / 100.0;
++        if (Math.hypot(dx, dy) <= threshold) return 0;
++        double angle = Math.atan2(dy, dx);
++        int sector = Math.floorMod((int)Math.floor(angle * mode / (2*Math.PI) + .5), mode);
++        return (mode == 4 ? FOUR : EIGHT)[sector];
++    }
++    static float x(int mask) { return ((mask&RIGHT)!=0?1:0)-((mask&LEFT)!=0?1:0); }
++    static float y(int mask) { return ((mask&DOWN)!=0?1:0)-((mask&UP)!=0?1:0); }
++    // The same predicate is used by the UI gate and independently tested.
++    static boolean canInput(boolean active, boolean attached, boolean windowFocus,
++            boolean connected, boolean viewOnly, boolean ordinaryDesktop,
++            boolean unlockNotice, boolean paused, boolean pip,
++            boolean menu, boolean keyboard, boolean orbPressed, boolean hasPicture) {
++        return active && attached && windowFocus && connected && !viewOnly && ordinaryDesktop
++                && !unlockNotice && !paused && !pip && !menu && !keyboard && !orbPressed && hasPicture;
++    }
++}
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
+index 72e38f8b..1db438c7 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
+@@ -254,8 +254,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         return true;
+     }
+     private boolean acceptsGameInput() {
+-        return gameActive && !pictureInPicture && !orbPressed && !keyboard.isOpen()
+-                && menu == null && waiting.getVisibility() == GONE;
++        // Game buttons cannot inject into a reported lock/credential/secure desktop
++        // or a paused privacy session. This is an additional client gate only.
++        RemotePrivacyScreen host = gameSession == null ? privacy : gameSession.privacyScreen;
++        return RemoteGameStick.canInput(gameActive, isAttachedToWindow(), hasWindowFocus(),
++                gameSession != null && !gameSession.isClosed(), gameSession == null || gameSession.isViewOnly(),
++                host.isUserDesktop(), host.unlockNotice, host.remotePaused, pictureInPicture,
++                menu != null, keyboard.isOpen(), orbPressed, waiting.getVisibility() == GONE);
+     }
+     private SharedPreferences inputDefaults;
+ 
+@@ -352,8 +357,15 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+             gamePad.setControlInsets(getPaddingLeft(), getPaddingTop(), getPaddingRight(), getPaddingBottom());
+     }
+     private void updateGamePadVisibility() {
+-        if (gamePad != null)
+-            gamePad.setVisibility(gameActive && !pictureInPicture && waiting.getVisibility() == GONE ? VISIBLE : GONE);
++        if (gamePad != null) {
++            RemotePrivacyScreen host = gameSession == null ? privacy : gameSession.privacyScreen;
++            boolean show = gameActive && !pictureInPicture && gameSession != null && !gameSession.isViewOnly()
++                    && host.isUserDesktop() && !host.unlockNotice && !host.remotePaused
++                    && waiting.getVisibility() == GONE;
++            if (!show && gamePad.hasHeldControls()) gamePad.release();
++            int visibility = show ? VISIBLE : GONE;
++            if (gamePad.getVisibility() != visibility) gamePad.setVisibility(visibility);
++        }
+     }
+     void attachMouseBar(FrameLayout safeArea, int controlsIndex, VirtualMouseBar bar) {
+         mouseBar=bar;
+@@ -502,7 +514,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+         resizeNotice.setVisibility(active && menu == null && privacyNotice.getVisibility() != VISIBLE ? VISIBLE : GONE);
+         if (menuResizeNotice != null) menuResizeNotice.setVisibility(active ? VISIBLE : GONE);
+     }
+-    void privacyScreen(RemotePrivacyScreen value){privacy=value;renderPrivacy();}
++    void privacyScreen(RemotePrivacyScreen value){
++        privacy=value;
++        // This callback is the host state-change entry point; release even without another touch event.
++        if (gamePad != null && gamePad.hasHeldControls() && !acceptsGameInput()) gamePad.release();
++        updateGamePadVisibility();
++        renderPrivacy();
++    }
+     void videoBottomChanged(int bottom) {
+         if (bottom == videoBottom) return;
+         videoBottom = bottom;
+@@ -1190,6 +1208,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+     }
+ 
+     private void keyboardChanged() {
++        if (keyboard.isOpen() && gamePad != null) gamePad.release();
+         updateAutoKeyboard();
+         requestLayout();
+         positionMouse();
+diff --git a/apps/android/native/rtc_bridge.cpp b/apps/android/native/rtc_bridge.cpp
+index 12a39ac3..359179c2 100644
+--- a/apps/android/native/rtc_bridge.cpp
++++ b/apps/android/native/rtc_bridge.cpp
+@@ -158,6 +158,9 @@ struct Session {
+         const int button = MouseButtonIndex(action.m.flag);
+         if (button >= 0 && buttons[button] == ButtonState::relative_down) return;
+       }
++      // A physical/ordinary key and a touch control may hold the same VK.
++      // Suppress the game edge until the last owner lets go, like mouse ownership.
++      if (!mobile_controller::ForwardGameKeyboardEdge(action, pressed_keys)) return;
+       Send(action.type == mouse ? kMouseStream : kKeyboardStream, action.to_json());
+     });
+   }
+@@ -775,8 +778,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(keyboardMapping)(JNIEnv* env, jc
+ static void SendKey(Session* s, int key, bool down) {
+   RemoteAction action{}; action.type = keyboard;
+   action.k = {static_cast<size_t>(key), 0, false, down ? key_down : key_up};
+-  if (down) s->pressed_keys.insert(key); else s->pressed_keys.erase(key);
+-  s->Send(kKeyboardStream, action.to_json());
++  if (mobile_controller::TrackOrdinaryKeyboardEdge(s->game, s->pressed_keys, key, down))
++    s->Send(kKeyboardStream, action.to_json());
+ }
+ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nKey)(JNIEnv*, jclass, jlong handle, jint key, jboolean down) {
+   auto* s = From(handle); if (!s) return;
+diff --git a/libs/controller/include/mobile_game_input.h b/libs/controller/include/mobile_game_input.h
+index c97446cf..967bc694 100644
+--- a/libs/controller/include/mobile_game_input.h
++++ b/libs/controller/include/mobile_game_input.h
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <cmath>
+ #include <map>
++#include <set>
+ 
+ #include "relative_mouse_motion.h"
+ 
+@@ -129,6 +130,20 @@ class GameInput {
+   RelativeMouseMotion motion_;
+ };
+ 
++// Android's ordinary keyboard and game pad share one authenticated session.
++// Existing game bindings maintain first/last owner per control. These helpers
++// extend that ownership to the same wire VK held by the ordinary keyboard.
++// They deliberately do not merge left/right modifier sides or alter shortcuts.
++inline bool ForwardGameKeyboardEdge(const RemoteAction& action,
++                                    const std::set<int>& ordinary) {
++  return action.type != keyboard || ordinary.count(static_cast<int>(action.k.key_value)) == 0;
++}
++inline bool TrackOrdinaryKeyboardEdge(const GameInput& game, std::set<int>& ordinary,
++                                      int key, bool down) {
++  if (down) ordinary.insert(key); else ordinary.erase(key);
++  return !game.Holds(key);
++}
++
+ }  // namespace crossdesk::mobile_controller
+ 
+ #endif
+diff --git a/libs/controller/src/mobile_game_layout.cpp b/libs/controller/src/mobile_game_layout.cpp
+index c786b5fd..e26f1607 100644
+--- a/libs/controller/src/mobile_game_layout.cpp
++++ b/libs/controller/src/mobile_game_layout.cpp
+@@ -13,6 +13,7 @@ namespace crossdesk::mobile_controller {
+ namespace {
+ using json = nlohmann::json;
+ constexpr int kProfileLimit = 12;
++constexpr size_t kControlLimit = 32;
+ constexpr int kMinSize = 50;
+ constexpr int kMaxSize = 300;
+ using Position = std::array<int, 2>;  // Thousandths of the available travel.
+@@ -57,9 +58,24 @@ struct Profile {
+   bool has_stick = false;
+   Placement stick;
+   std::vector<Button> buttons;
++  int dead_zone = 25;  // percent of stick travel; old profiles retain a sensible default
++  int stick_mode = 8;
+ };
+-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Profile, name, dirs, has_stick, stick,
+-                                  buttons)
++// Extra Android game-pad fields are optional when reading existing mobile profiles.
++void to_json(json& j, const Profile& p) {
++  j = {{"name", p.name}, {"dirs", p.dirs}, {"has_stick", p.has_stick},
++       {"stick", p.stick}, {"buttons", p.buttons}, {"dead_zone", p.dead_zone},
++       {"stick_mode", p.stick_mode}};
++}
++void from_json(const json& j, Profile& p) {
++  j.at("name").get_to(p.name);
++  j.at("dirs").get_to(p.dirs);
++  j.at("has_stick").get_to(p.has_stick);
++  j.at("stick").get_to(p.stick);
++  j.at("buttons").get_to(p.buttons);
++  p.dead_zone = j.value("dead_zone", 25);
++  p.stick_mode = j.value("stick_mode", 8);
++}
+ struct Library {
+   int active = 0;
+   std::vector<Profile> profiles;
+@@ -110,7 +126,9 @@ bool Valid(const Library& lib) {
+       lib.active < 0 || size_t(lib.active) >= lib.profiles.size())
+     return false;
+   for (const auto& p : lib.profiles) {
+-    if (p.name.empty() || p.name.size() > 64 || !ValidPlacement(p.stick) ||
++    if (p.dead_zone < 10 || p.dead_zone > 50 ||
++        (p.stick_mode != 4 && p.stick_mode != 8) ||
++        p.name.empty() || p.name.size() > 64 || !ValidPlacement(p.stick) ||
+         !std::all_of(p.dirs.begin(), p.dirs.end(), ValidKey))
+       return false;
+     for (const auto& b : p.buttons)
+@@ -130,6 +148,36 @@ Profile WasdProfile(int first = 32, int second = 82) {
+   return p;
+ }
+ 
++// New presets are independent normal-key layouts; no macros and no game assets.
++Profile MinecraftProfile() {
++  Profile p;
++  p.name = "Minecraft (Java)";
++  p.has_stick = true;
++  // Position the two primary actions/jump on the right; inventory, sneak,
++  // sprint, off-hand and pause are each a single ordinary VK or mouse edge.
++  p.buttons = {
++      {-1, {{1000, 700}, 135, true}},
++      {-2, {{795, 700}, 125, true}},
++      {32, {{1000, 1000}, 145, true}},
++      {16, {{790, 1000}, 100, true}},
++      {17, {{200, 1000}, 90, true}},
++      {'E', {{1000, 10}, 100, true}},
++      {'F', {{800, 10}, 85, true}},
++      {27, {{580, 10}, 80, true}}};
++  return p;
++}
++Profile CelesteProfile() {
++  Profile p;
++  p.name = "Celeste";
++  p.has_stick = true;
++  p.dirs = {38, 37, 40, 39};
++  p.dead_zone = 22;
++  p.buttons = {{'C', {{1000, 1000}, 160, true}},
++               {'X', {{780, 750}, 145, true}},
++               {'Z', {{1000, 420}, 125, true}},
++               {27, {{950, 10}, 85, true}}};
++  return p;
++}
+ void AddMissingPreset(Library& lib, const Profile& preset) {
+   if (lib.profiles.size() >= kProfileLimit) return;
+   for (const auto& profile : lib.profiles)
+@@ -167,7 +215,13 @@ Library Load(const json& q) {
+     } catch (const json::exception&) {
+     }
+   }
+-  return {0, {blank, WasdProfile(q.value("first", 32), q.value("second", 82))}};
++  Library lib{0, {blank, WasdProfile(q.value("first", 32), q.value("second", 82))}};
++  if (q.value("game_presets", false)) {
++    AddMissingPreset(lib, MinecraftProfile());
++    AddMissingPreset(lib, CelesteProfile());
++    lib.active = 2;  // usable on the first game-mode entry; preserve saved selection
++  }
++  return lib;
+ }
+ 
+ struct Point {
+@@ -313,6 +367,27 @@ void Edit(Library& lib, const json& q, double w, double h) {
+   const int id = q.value("id", 0), key = q.value("key", 0);
+   const bool stick = id == 1 && p.has_stick;
+   const bool button = id >= 3 && size_t(id - 3) < p.buttons.size();
++  if (op == "preset") {
++    const Profile preset = id == 1 ? MinecraftProfile() : CelesteProfile();
++    if (!q.value("game_presets", false) || (id != 1 && id != 2)) return;
++    // Never overwrite a named customized layout. Selection is idempotent.
++    const auto it = std::find_if(lib.profiles.begin(), lib.profiles.end(),
++                                 [&](const Profile& other) { return other.name == preset.name; });
++    if (it != lib.profiles.end()) lib.active = int(it - lib.profiles.begin());
++    else if (lib.profiles.size() < kProfileLimit) {
++      lib.profiles.push_back(preset);
++      lib.active = int(lib.profiles.size()) - 1;
++    }
++    return;
++  }
++  if (op == "stickOptions" && q.value("game_presets", false) && p.has_stick) {
++    const int dead = q.value("deadZone", p.dead_zone), mode = q.value("stickMode", p.stick_mode);
++    if (dead >= 10 && dead <= 50 && (mode == 4 || mode == 8)) {
++      p.dead_zone = dead;
++      p.stick_mode = mode;
++    }
++    return;
++  }
+   if (op == "select" && id >= 0 && size_t(id) < lib.profiles.size())
+     lib.active = id;
+   if (op == "copy" || op == "rename") {
+@@ -336,7 +411,7 @@ void Edit(Library& lib, const json& q, double w, double h) {
+   else if (op == "direction" && p.has_stick && id >= 0 && id < 4 &&
+            ValidKey(key))
+     p.dirs[id] = key;
+-  else if (op == "add" && ValidButton(key))
++  else if (op == "add" && ValidButton(key) && p.buttons.size() < kControlLimit)
+     p.buttons.push_back({key, {}});
+   else if (op == "bind" && button && ValidButton(key))
+     p.buttons[id - 3].key = key;
+@@ -394,6 +469,8 @@ std::string UpdateGameLayout(const std::string& request) {
+                 {"active", lib.active},
+                 {"names", names},
+                 {"dirs", p.dirs},
++                {"deadZone", p.dead_zone},
++                {"stickMode", p.stick_mode},
+                 {"controls", controls},
+                 {"minSize", kMinSize},
+                 {"maxSize", kMaxSize},

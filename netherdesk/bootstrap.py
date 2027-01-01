@@ -13,7 +13,9 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, game_touch=False):
+    # Game-touch inherits the already verified keyboard/workstation Android baseline.
+    if game_touch: keyboard_redirection = True
     # Never update or remove an existing checkout. A failed run is inspectable.
     dest = dest.resolve()
     if dest == HERE or HERE in dest.parents or dest == HERE.parent:
@@ -68,6 +70,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
     if keyboard_redirection:
         git(dest,"apply","--check",HERE/"keyboard-redirection.patch")
         git(dest,"apply","--index",HERE/"keyboard-redirection.patch")
+    if game_touch:
+        git(dest,"apply","--check",HERE/"game-touch.patch")
+        git(dest,"apply","--index",HERE/"game-touch.patch")
     # Keep references but do not activate upstream CI, signing, sponsorship or release jobs.
     (dest/"upstream").mkdir()
     git(dest, "mv", ".github/workflows", "upstream/workflows")
@@ -99,8 +104,9 @@ def main():
     parser.add_argument("--keyboard-shortcuts", action="store_true", help="apply Android debug-only scoped Alt+Tab capture on top of LAN diagnostics")
     parser.add_argument("--workstation-controls", action="store_true", help="apply compact controls, manual clipboard default and three-state presence on top of keyboard experiment")
     parser.add_argument("--keyboard-redirection", action="store_true", help="apply generalized scoped keyboard redirection on top of the workstation controls")
+    parser.add_argument("--game-touch", action="store_true", help="apply the independent Android game touch mode overlay on the keyboard redirection baseline")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.game_touch)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0
