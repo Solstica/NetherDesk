@@ -23,15 +23,16 @@ index 30cb0711..8c779ff6 100644
              android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
              android:label="@string/netherdesk_shortcut_service_label">
 diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java
-index 0c2b023c..ac32ce3e 100644
+index 0c2b023c..9cb6c6cf 100644
 --- a/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java
 +++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/GamePadView.java
 @@ -45,7 +45,9 @@ final class GamePadView extends FrameLayout {
      private final List<Control> controls = new ArrayList<>();
      private final List<String> names = new ArrayList<>();
      private int active, directions, minSize, maxSize, selectedId;
+-    private boolean editing, canCopy;
 +    private int deadZone = 25, stickMode = 8;
-     private boolean editing, canCopy;
++    private boolean editing, canCopy, layoutReady;
 +    private static String gameText(String zh, String en) { return L10n.isChinese() ? zh : en; }
  
      private static final class Control {
@@ -58,7 +59,7 @@ index 0c2b023c..ac32ce3e 100644
              String saved = prefs.getString("layouts_v1", "");
              JSONObject q = new JSONObject()
                                 .put("saved", saved)
-@@ -163,7 +171,10 @@ final class GamePadView extends FrameLayout {
+@@ -163,12 +171,13 @@ final class GamePadView extends FrameLayout {
                                 .put("w", controlWidth() / density)
                                 .put("h", controlHeight() / density)
                                 .put("first", prefs.getInt("action0", 32))
@@ -70,7 +71,12 @@ index 0c2b023c..ac32ce3e 100644
              JSONObject scene =
                  new JSONObject(NativeSession.gameLayout(q.toString().getBytes(StandardCharsets.UTF_8)));
              String next = scene.getString("saved");
-@@ -180,13 +191,15 @@ final class GamePadView extends FrameLayout {
+-            if (!next.equals(saved))
+-                prefs.edit().putString("layouts_v1", next).apply();
+             if (keys.isEmpty()) {
+                 JSONArray options = scene.getJSONArray("keys");
+                 for (int i=0;i<options.length();i++) {
+@@ -180,13 +189,16 @@ final class GamePadView extends FrameLayout {
              minSize = scene.getInt("minSize");
              maxSize = scene.getInt("maxSize");
              canCopy = scene.getBoolean("canCopy");
@@ -79,6 +85,7 @@ index 0c2b023c..ac32ce3e 100644
              names.clear();
              JSONArray titles = scene.getJSONArray("names");
              for (int i = 0; i < titles.length(); i++) names.add(titles.getString(i));
++            if (active < 0 || active >= names.size()) throw new JSONException("Invalid active game profile");
              JSONArray dirs = scene.getJSONArray("dirs");
              directions = 0;
              for (int i = 0; i < 4; i++) directions |= dirs.getInt(i) << (8 * i);
@@ -87,18 +94,29 @@ index 0c2b023c..ac32ce3e 100644
                  selectedId = 0;
                  pad.clearGesture();
              }
-@@ -198,7 +211,9 @@ final class GamePadView extends FrameLayout {
+@@ -195,10 +207,20 @@ final class GamePadView extends FrameLayout {
+             for (int i = 0; i < items.length(); i++) controls.add(new Control(items.getJSONObject(i), left, top));
+             if (op.equals("addStick")) selectedId = STICK;
+             if (op.equals("add") && !controls.isEmpty()) selectedId = controls.get(controls.size() - 1).id;
++            layoutReady = true;
++            if (!next.equals(saved)) prefs.edit().putString("layouts_v1", next).apply();
              updateTools();
              pad.invalidate();
          } catch (JSONException error) {
 -            throw new IllegalStateException("Invalid game layout", error);
-+            // Never crash the session or overwrite the saved layout on a malformed scene.
++            // Never continue with stale/partially decoded buttons or overwrite the saved layout.
 +            pad.release();
++            layoutReady = false;
++            controls.clear();
++            names.clear();
++            selectedId = 0;
++            updateTools();
++            pad.invalidate();
 +            Toast.makeText(getContext(), gameText("游戏布局读取失败，请退出游戏模式重试", "Game layout unavailable; exit game mode and retry"), Toast.LENGTH_SHORT).show();
          }
      }
      private void change(String op, int id, int key) {
-@@ -210,6 +225,7 @@ final class GamePadView extends FrameLayout {
+@@ -210,6 +232,7 @@ final class GamePadView extends FrameLayout {
          return keys.getOrDefault(k, "");
      }
      private void chooseProfile() {
@@ -106,7 +124,7 @@ index 0c2b023c..ac32ce3e 100644
          List<String> rows = new ArrayList<>(names);
          rows.set(active, "✓ " + rows.get(active));
          if (canCopy)
-@@ -217,11 +233,19 @@ final class GamePadView extends FrameLayout {
+@@ -217,11 +240,19 @@ final class GamePadView extends FrameLayout {
          rows.add(L10n.tr("重命名"));
          if (names.size() > 1)
              rows.add(L10n.tr("删除"));
@@ -127,7 +145,7 @@ index 0c2b023c..ac32ce3e 100644
                          change("select", i, 0);
                      else if (canCopy && i == names.size())
                          nameProfile(true);
-@@ -296,17 +320,49 @@ final class GamePadView extends FrameLayout {
+@@ -296,17 +327,49 @@ final class GamePadView extends FrameLayout {
      private void editControl(Control c) {
          AlertDialog.Builder menu;
          if (c.id == STICK) {
@@ -179,7 +197,7 @@ index 0c2b023c..ac32ce3e 100644
      private void resizeControl(Control c) {
          EditText input = new EditText(getContext());
          input.setInputType(InputType.TYPE_CLASS_NUMBER);
-@@ -329,8 +385,11 @@ final class GamePadView extends FrameLayout {
+@@ -329,8 +392,11 @@ final class GamePadView extends FrameLayout {
          }));
          dialog.show();
      }
@@ -189,11 +207,11 @@ index 0c2b023c..ac32ce3e 100644
 +    boolean hasHeldControls() { return pad != null && pad.owners.size() != 0; }
 +    @Override protected void onVisibilityChanged(View changedView, int visibility) {
 +        super.onVisibilityChanged(changedView, visibility);
-+        if (visibility != VISIBLE && pad != null && (hasHeldControls() || pad.dragFinger != -1)) release();
++        if (visibility != VISIBLE && pad != null) release();
      }
      @Override
      protected void onSizeChanged(int w, int h, int oldW, int oldH) {
-@@ -370,6 +429,7 @@ final class GamePadView extends FrameLayout {
+@@ -370,10 +436,11 @@ final class GamePadView extends FrameLayout {
          final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
          final android.util.SparseArray<Contact> owners = new android.util.SparseArray<>();
          float stickX, stickY, downX, downY, dragX, dragY, pinchSpan;
@@ -201,7 +219,12 @@ index 0c2b023c..ac32ce3e 100644
          Control drag;
          int dragFinger = -1, pinchFinger = -1, pinchSize;
          long lookTapBegan = -1;
-@@ -397,11 +457,14 @@ final class GamePadView extends FrameLayout {
+-        boolean moved, tapToEdit;
++        boolean moved, tapToEdit, blockedGesture;
+         final SynthesizedMouseWheel synthesizedWheel;
+         Pad(Context c) {
+             super(c);
+@@ -397,11 +464,14 @@ final class GamePadView extends FrameLayout {
              if (c == null) return;
              float travel = 46 * c.size / 100f;
              float dx = (x - c.x) / travel, dy = (y - c.y) / travel, len = Math.max(1, (float) Math.hypot(dx, dy));
@@ -219,7 +242,7 @@ index 0c2b023c..ac32ce3e 100644
          }
          private void release() {
              synthesizedWheel.reset();
-@@ -409,6 +472,7 @@ final class GamePadView extends FrameLayout {
+@@ -409,6 +479,7 @@ final class GamePadView extends FrameLayout {
              owners.clear();
              lookTapBegan = -1;
              stickX = stickY = 0;
@@ -227,7 +250,7 @@ index 0c2b023c..ac32ce3e 100644
              clearGesture();
              if (!editing) session.gameInput(0, 0, 0, 0);
              invalidate();
-@@ -439,6 +503,7 @@ final class GamePadView extends FrameLayout {
+@@ -439,6 +510,7 @@ final class GamePadView extends FrameLayout {
                  return true;
              } else if (a == MotionEvent.ACTION_POINTER_DOWN && pinchFinger < 0) {
                  int first = e.findPointerIndex(dragFinger);
@@ -235,21 +258,30 @@ index 0c2b023c..ac32ce3e 100644
                  float x = e.getX(first) / density, y = e.getY(first) / density;
                  float x2 = e.getX(idx) / density, y2 = e.getY(idx) / density;
                  if (drag == null) drag = selectedControl();
-@@ -501,27 +566,34 @@ final class GamePadView extends FrameLayout {
+@@ -501,27 +573,42 @@ final class GamePadView extends FrameLayout {
          @Override
          public boolean onGenericMotionEvent(MotionEvent e) {
              // Hover can reach the pad before a newly opened menu has been laid out.
-+                if (!inputEnabled.getAsBoolean() && owners.size() != 0) release();
-             if (!editing && inputEnabled.getAsBoolean() && video.gameMouseEvent(e)) return true;
+-            if (!editing && inputEnabled.getAsBoolean() && video.gameMouseEvent(e)) return true;
++            if (!layoutReady || !inputEnabled.getAsBoolean()) {
++                if (!blockedGesture) { release(); blockedGesture = true; }
++                return true;
++            }
++            blockedGesture = false;
++            if (!editing && video.gameMouseEvent(e)) return true;
              return super.onGenericMotionEvent(e);
          }
          @Override
          public boolean onTouchEvent(MotionEvent e) {
 -            if (!inputEnabled.getAsBoolean()) return true;
-+            if (e.getActionMasked() == MotionEvent.ACTION_CANCEL || !inputEnabled.getAsBoolean()) {
-+                if (e.getActionMasked() == MotionEvent.ACTION_CANCEL || owners.size() != 0 || dragFinger != -1) release();
++            if (e.getActionMasked() == MotionEvent.ACTION_CANCEL || !layoutReady || !inputEnabled.getAsBoolean()) {
++                // Release native video contacts as well as owned overlay keys, even
++                // if the blocked gesture had no buttons/joystick held.
++                if (!blockedGesture || e.getActionMasked() == MotionEvent.ACTION_CANCEL) release();
++                blockedGesture = true;
 +                return true;
 +            }
++            blockedGesture = false;
              if (!editing && video.gameMouseEvent(e)) return true;
              if (synthesizedWheel.onTouchEvent(e)) return true;
              return handleTouchEvent(e);
@@ -273,7 +305,7 @@ index 0c2b023c..ac32ce3e 100644
                  Control c = hit(x, y);
                  // Both views fill the video area. A finger keeps its initial target until up.
                  if (c == null && e.getToolType(idx) == MotionEvent.TOOL_TYPE_FINGER && video.handleNativeTouch(e))
-@@ -542,8 +614,7 @@ final class GamePadView extends FrameLayout {
+@@ -542,8 +629,7 @@ final class GamePadView extends FrameLayout {
                  for (int i = 0; i < owners.size(); i++) {
                      Contact prev = owners.valueAt(i);
                      int id = owners.keyAt(i), p = e.findPointerIndex(prev.finger);
@@ -283,7 +315,7 @@ index 0c2b023c..ac32ce3e 100644
                      x = e.getX(p) / density;
                      y = e.getY(p) / density;
                      if (id == LOOK && lookTapBegan >= 0) {
-@@ -570,14 +641,18 @@ final class GamePadView extends FrameLayout {
+@@ -570,14 +656,18 @@ final class GamePadView extends FrameLayout {
                          lookTapBegan = -1;
                      }
                      owners.removeAt(i);
@@ -303,7 +335,7 @@ index 0c2b023c..ac32ce3e 100644
              invalidate();
              return true;
          }
-@@ -591,27 +666,50 @@ final class GamePadView extends FrameLayout {
+@@ -591,27 +681,50 @@ final class GamePadView extends FrameLayout {
                  float r = c.radius * percent / c.size, scale = percent / 100f;
                  float x = moved && c == drag ? dragX : c.x, y = moved && c == drag ? dragY : c.y;
                  paint.setStyle(Paint.Style.FILL);
@@ -397,7 +429,7 @@ index 00000000..a0fffc86
 +    }
 +}
 diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
-index 72e38f8b..1db438c7 100644
+index 72e38f8b..e97ab514 100644
 --- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
 +++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionControls.java
 @@ -254,8 +254,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
@@ -416,7 +448,7 @@ index 72e38f8b..1db438c7 100644
      }
      private SharedPreferences inputDefaults;
  
-@@ -352,8 +357,15 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+@@ -352,8 +357,17 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
              gamePad.setControlInsets(getPaddingLeft(), getPaddingTop(), getPaddingRight(), getPaddingBottom());
      }
      private void updateGamePadVisibility() {
@@ -427,14 +459,16 @@ index 72e38f8b..1db438c7 100644
 +            boolean show = gameActive && !pictureInPicture && gameSession != null && !gameSession.isViewOnly()
 +                    && host.isUserDesktop() && !host.unlockNotice && !host.remotePaused
 +                    && waiting.getVisibility() == GONE;
-+            if (!show && gamePad.hasHeldControls()) gamePad.release();
++            // Hiding a visible overlay must also cancel any uncovered native
++            // video contacts that are not present in the game-pad owner map.
++            if (!show && gamePad.getVisibility() == VISIBLE) gamePad.release();
 +            int visibility = show ? VISIBLE : GONE;
 +            if (gamePad.getVisibility() != visibility) gamePad.setVisibility(visibility);
 +        }
      }
      void attachMouseBar(FrameLayout safeArea, int controlsIndex, VirtualMouseBar bar) {
          mouseBar=bar;
-@@ -502,7 +514,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+@@ -502,7 +516,13 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
          resizeNotice.setVisibility(active && menu == null && privacyNotice.getVisibility() != VISIBLE ? VISIBLE : GONE);
          if (menuResizeNotice != null) menuResizeNotice.setVisibility(active ? VISIBLE : GONE);
      }
@@ -449,7 +483,7 @@ index 72e38f8b..1db438c7 100644
      void videoBottomChanged(int bottom) {
          if (bottom == videoBottom) return;
          videoBottom = bottom;
-@@ -1190,6 +1208,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
+@@ -1190,6 +1210,7 @@ final class SessionControls extends FrameLayout implements RemoteVideoView.Deskt
      }
  
      private void keyboardChanged() {
