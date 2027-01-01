@@ -1,0 +1,30 @@
+name: NetherDesk file drop policy and published receipt fixtures
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/file-drop]
+    paths: ['netherdesk/file-drop.patch', 'netherdesk/tests/file-drop/**', '.github/workflows/test-file-drop.yml', 'netherdesk/FILE_DROP.md']
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Materialize exact existing Android and Windows overlays
+        run: |
+          python netherdesk/bootstrap.py "$RUNNER_TEMP/crossdesk" --keyboard-redirection --wan-office --service-hardening --low-bandwidth-office --padding-trace --input-recovery --private-turn
+          git -C "$RUNNER_TEMP/crossdesk" apply --check "$GITHUB_WORKSPACE/netherdesk/file-drop.patch"
+          git -C "$RUNNER_TEMP/crossdesk" apply "$GITHUB_WORKSPACE/netherdesk/file-drop.patch"
+      - name: Production policy and queue fixtures
+        run: python netherdesk/tests/file-drop/drop_queue_test.py "$RUNNER_TEMP/crossdesk"
+      - name: Real C++ wire receive fixture
+        run: |
+          cd "$RUNNER_TEMP/crossdesk"
+          g++ -std=c++20 -O2 -Ilibs/controller/include -Ilibs/wire/include "$GITHUB_WORKSPACE/netherdesk/tests/file-drop/receive_receipt_test.cpp" libs/wire/src/file_transfer.cpp -o "$RUNNER_TEMP/receipt-test"
+          "$RUNNER_TEMP/receipt-test" "$RUNNER_TEMP"

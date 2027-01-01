@@ -1,0 +1,824 @@
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+index b9834fa..2d8b4f5 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/MainActivity.java
+@@ -116,6 +116,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     private String signalingServer="", localIdentity="", signalError="";
+     private int signalState=-1;
+     private boolean foreground, resumed;
++    private RemoteFileDrop remoteFileDrop;
+     private boolean keyboardCaptureRequested, shortcutFilterRequested;
+     private boolean keyboardRedirectArmed;
+     private boolean mouseBackAsRightClick;
+@@ -194,7 +195,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     };
+     private final BroadcastReceiver keyboardScreenOff=new BroadcastReceiver(){
+         @Override public void onReceive(Context context,Intent intent){
+-            if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction()))stopKeyboardRedirect();
++            if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction())){stopKeyboardRedirect(); cancelFileDrop();}
+         }
+     };
+     private Runnable backAction;
+@@ -323,6 +324,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     // per-page decor-fitting call below is restricted to Android 11–14.
+     @SuppressWarnings("deprecation")
+     private void installRoot(String nextPage,boolean sessionPage){
++        if(remoteFileDrop!=null){remoteFileDrop.close();remoteFileDrop=null;}
+         PageHost.Motion motion=PageHost.Motion.NONE;
+         if(canvas!=null&&foreground&&!page.equals(nextPage)){
+             if(nextPage.equals("session"))motion=PageHost.Motion.SESSION_IN;
+@@ -1026,6 +1028,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         video.setFixedPicture(sessionDefaults.getBoolean(FIXED_PICTURE, false));
+         // Video, cursor and touch input share the same session coordinates.
+         safeArea.addView(video,0,new FrameLayout.LayoutParams(-1,-1));
++        NativeSession dropSession = session;
++        remoteFileDrop = new RemoteFileDrop(this, safeArea, dropSession, () -> canAcceptFileDrop(dropSession));
+         controls=new SessionControls(this,ui,video::setKeyboardInset,new SessionControls.Actions(){
+             public void disconnect(){confirmDisconnect();}public void display(){selectDisplay();}public void clipboard(){MainActivity.this.clipboard();}
+             public void sendFile(){chooseFile();}public void saveFile(java.io.File file){saveReceivedFile(file);}public void secureAttention(){MainActivity.this.secureAttention();}
+@@ -1071,7 +1075,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+             public void toggleKeyboardRedirect() { MainActivity.this.toggleKeyboardRedirect(); }
+             public void shortcutContextChanged() { syncKeyboardCapture(); }
+             public void viewOnlyChanged(boolean viewOnly) {
+-                if (viewOnly) stopKeyboardRedirect();
++                if (viewOnly) { stopKeyboardRedirect(); cancelFileDrop(); }
+                 updateClipboardFocus();
+                 if (!viewOnly) scheduleDisplayFollow();
+             }
+@@ -1153,7 +1157,17 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         cancelDisconnect.setAlpha(pending ? .45f : 1f);
+         disconnectDialog.setCancelable(!pending);
+     }
++    private boolean canAcceptFileDrop(NativeSession candidate) {
++        return ready && candidate != null && candidate == session && "session".equals(page)
++            && foreground && (resumed || isInMultiWindowMode()) && !isFinishing()
++            && !pictureInPictureUi && !isInPictureInPictureMode()
++            && "windows".equals(hostPlatform) && hasNetworkConsent()
++            && candidate.privacyScreen.isUserDesktop() && !candidate.privacyScreen.unlockNotice
++            && !candidate.privacyScreen.remotePaused;
++    }
++    private void cancelFileDrop(){if(remoteFileDrop!=null)remoteFileDrop.cancel();}
+     private void end(String reason){
++        cancelFileDrop();
+         stopKeyboardRedirect();
+         if (!reason.isEmpty() && session != null) lastLanFailure = session.lanFailureReport();
+         if (disconnectDialog != null) disconnectDialog.dismiss();
+@@ -2210,6 +2224,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         if (controls != null) controls.refreshSessionControls();
+     }
+     @Override public void privacyChanged() {
++        if(remoteFileDrop!=null)remoteFileDrop.validate();
+         if(session!=null&&(!session.privacyScreen.isUserDesktop()||session.privacyScreen.unlockNotice
+                 ||session.privacyScreen.remotePaused))stopKeyboardRedirect();
+         if (controls != null && session != null) controls.privacyScreen(session.privacyScreen);
+@@ -2632,6 +2647,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         if(!entered){setPictureInPictureUi(false);prepareBackgroundSession(false);}
+     }
+     private void setPictureInPictureUi(boolean value){
++        if(value)cancelFileDrop();
+         if (value) stopKeyboardRedirect();
+         pictureInPictureUi=value;
+         scheduleDisplayFollow();
+@@ -2665,9 +2681,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+     }
+     @Override protected void onResume(){super.onResume();resumed=true;verifySignaling();privacyChanged();if(!isInPictureInPictureMode())enteredPictureInPicture=false;setPictureInPictureUi(isInPictureInPictureMode());updatePictureInPicture();if(ready&&!canUsePictureInPicture())prepareBackgroundSession(true);if(backgroundSession!=null)requestBackgroundNotifications();}
+     // onStart marks a new visit; focus/resume callbacks must not reopen a refused notice.
+-    @Override protected void onPause(){resumed=false;stopKeyboardRedirect();if(session!=null)session.cancelTextFocus();updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
++    @Override protected void onPause(){resumed=false;if(!isInMultiWindowMode())cancelFileDrop();stopKeyboardRedirect();if(session!=null)session.cancelTextFocus();updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
+     @Override protected void onStart(){super.onStart();foreground=true;restoreBackgroundSession();appUpdates.setEnabled(hasNetworkConsent());if(!skipThemeConsent&&!hasNetworkConsent())consent(this::renderSignaling);skipThemeConsent=false;ensureSignaling();showConnectionMessage();}
+-    @Override protected void onStop(){if(wakeDialog!=null)wakeDialog.dismiss();if(session!=null)session.stopMicrophone();dismissPrivacyUnlockDialog();if(controls!=null)controls.closeKeyboard();foreground=false;appUpdateInstaller.stop();appUpdates.setEnabled(false);if(privacyDialog!=null)privacyDialog.dismiss();pageHost.finish();
++    @Override protected void onStop(){cancelFileDrop();if(wakeDialog!=null)wakeDialog.dismiss();if(session!=null)session.stopMicrophone();dismissPrivacyUnlockDialog();if(controls!=null)controls.closeKeyboard();foreground=false;appUpdateInstaller.stop();appUpdates.setEnabled(false);if(privacyDialog!=null)privacyDialog.dismiss();pageHost.finish();
+         markSignalingBackgrounded();
+         if(connectionDialog!=null)connectionDialog.dismiss();
+         // Closing native PiP is an explicit end, not a request for invisible
+@@ -2684,6 +2700,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
+         }else if(documentSession==null||documentSession!=session||isFinishing()){if(session!=null)end(isFinishing()?"":L10n.tr("远程窗口已关闭，或后台保活未能启动，会话已结束"));stopSignaling();}
+         super.onStop();}
+     @Override protected void onDestroy(){
++        if(remoteFileDrop!=null){remoteFileDrop.close();remoteFileDrop=null;}
+         stopKeyboardRedirect();
+         appUpdateInstaller.close();
+         if (clipboardDialog != null) clipboardDialog.dismiss();
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
+index 27a2212..bf966a9 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/NativeSession.java
+@@ -964,16 +964,32 @@ final class NativeSession implements AutoCloseable {
+     void retryFile(SessionFiles.Transfer item) {
+         if (!closed && connected && !viewOnly) files.retry(item);
+     }
+-    private void prepareFile(Uri uri){
+-        documents.prepare(uri,new SessionDocuments.Prepared(){
+-            public void ready(File file,String name){execute(()->{
+-                if(viewOnly||!connected||!nSendFile(handle,file.getAbsolutePath(),name.getBytes(StandardCharsets.UTF_8))){
+-                    file.delete();failed(name);
+-                } else pumpFiles();
+-            });}
++    boolean canSendDroppedFiles() { return !closed && connected && !viewOnly && !files.hasPendingDrop(); }
++    void stageDroppedFiles(java.util.List<Uri> uris, android.os.CancellationSignal cancel,
++                           java.util.function.Consumer<java.util.List<SessionDocuments.Staged>> done) {
++        if (!canSendDroppedFiles()) { done.accept(null); return; }
++        documents.stageDropped(uris, cancel, done);
++    }
++    boolean enqueueDroppedFiles(java.util.List<SessionDocuments.Staged> items) {
++        return canSendDroppedFiles() && files.enqueueDropped(items);
++    }
++    private void prepareFile(SessionFiles.Transfer item){
++        if (item.staged != null) {
++            sendPreparedFile(item.staged.file, item.staged.name);
++            return;
++        }
++        documents.prepare(item.source,new SessionDocuments.Prepared(){
++            public void ready(File file,String name){sendPreparedFile(file,name);}
+             public void failed(String name){ui(()->files.preparationFailed(name));}
+         });
+     }
++    private void sendPreparedFile(File file, String name) {
++        execute(()->{
++            if(viewOnly||!connected||!nSendFile(handle,file.getAbsolutePath(),name.getBytes(StandardCharsets.UTF_8))){
++                file.delete();ui(()->files.preparationFailed(name));
++            } else pumpFiles();
++        });
++    }
+     void saveFile(File file,Uri destination){
+         if(closed||!files.beginSave(file))return;
+         documents.save(file,destination,success->ui(()->files.finishSave(file,success)));
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteDropPolicy.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteDropPolicy.java
+new file mode 100644
+index 0000000..9f5043d
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteDropPolicy.java
+@@ -0,0 +1,56 @@
++package cn.crossdesk.mobile;
++
++import java.io.*;
++import java.nio.charset.StandardCharsets;
++import java.util.Locale;
++import java.util.function.BooleanSupplier;
++
++/** Bounded, local-only staging policy. No network, clipboard or URI retention. */
++final class RemoteDropPolicy {
++    static final int MAX_FILES = 8;
++    static final long MAX_FILE = 256L * 1024 * 1024, MAX_BATCH = 512L * 1024 * 1024;
++    static final long TIMEOUT_MS = 120_000;
++
++    static boolean mime(String value) {
++        if (value == null || value.length() > 128) return false;
++        String type = value.toLowerCase(Locale.ROOT);
++        return type.matches("[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+")
++                && !type.equals("vnd.android.document/directory")
++                && !type.equals("inode/directory")
++                && !type.equals("application/x-directory")
++                && !type.equals("text/uri-list");
++    }
++
++    static boolean name(String value) {
++        if (value == null || value.isEmpty() || value.equals(".") || value.equals("..")
++                || value.endsWith(".") || value.endsWith(" ") || value.startsWith(" ")
++                || value.getBytes(StandardCharsets.UTF_8).length > 240) return false;
++        for (int i = 0; i < value.length(); ++i) {
++            char c = value.charAt(i);
++            if (Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
++                    || "<>:\"/\\|?*".indexOf(c) >= 0) return false;
++        }
++        String stem = value.split("\\.", 2)[0].trim().toUpperCase(Locale.ROOT);
++        return !stem.matches("CON|PRN|AUX|NUL|CLOCK\\$|CONIN\\$|CONOUT\\$|COM[1-9¹²³]|LPT[1-9¹²³]");
++    }
++
++    static boolean size(long size, long committed) {
++        return size >= 0 && size <= MAX_FILE && committed >= 0 && committed <= MAX_BATCH - size;
++    }
++
++    static void copy(InputStream source, OutputStream target, long expected,
++                     BooleanSupplier valid) throws IOException {
++        if (!size(expected, 0)) throw new IOException("Unsupported file size");
++        byte[] bytes = new byte[64 * 1024];
++        long copied = 0;
++        for (;;) {
++            if (!valid.getAsBoolean()) throw new IOException("Drop cancelled");
++            int n = source.read(bytes);
++            if (n == -1) break;
++            if (n == 0 || n > expected - copied) throw new IOException("File changed");
++            target.write(bytes, 0, n);
++            copied += n;
++        }
++        if (copied != expected || !valid.getAsBoolean()) throw new IOException("File changed or cancelled");
++    }
++}
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteFileDrop.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteFileDrop.java
+new file mode 100644
+index 0000000..e704fe7
+--- /dev/null
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteFileDrop.java
+@@ -0,0 +1,143 @@
++package cn.crossdesk.mobile;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ClipData;
++import android.content.ClipDescription;
++import android.content.Intent;
++import android.content.pm.PackageManager;
++import android.net.Uri;
++import android.os.CancellationSignal;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.Process;
++import android.provider.DocumentsContract;
++import android.view.DragAndDropPermissions;
++import android.view.DragEvent;
++import android.view.View;
++import android.widget.Toast;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.function.BooleanSupplier;
++
++/** Activity-owned temporary drag grant; only a confirmed, visible, existing session may enqueue. */
++final class RemoteFileDrop implements View.OnDragListener {
++    private final Activity activity;
++    private final View target;
++    private final NativeSession session;
++    private final BooleanSupplier eligible;
++    private final Handler ui = new Handler(Looper.getMainLooper());
++    private Lease pending;
++    private AlertDialog confirmation;
++
++    private static final class Lease {
++        final DragAndDropPermissions grant;
++        final CancellationSignal cancellation = new CancellationSignal();
++        Runnable timeout;
++        Lease(DragAndDropPermissions grant) { this.grant = grant; }
++    }
++    RemoteFileDrop(Activity activity, View target, NativeSession session, BooleanSupplier eligible) {
++        this.activity = activity; this.target = target; this.session = session; this.eligible = eligible;
++        target.setOnDragListener(this);
++    }
++    private boolean available() { return eligible.getAsBoolean() && session.canSendDroppedFiles(); }
++
++    @Override public boolean onDrag(View view, DragEvent event) {
++        switch (event.getAction()) {
++            case DragEvent.ACTION_DRAG_STARTED: {
++                if (!available() || pending != null) return false;
++                ClipDescription desc = event.getClipDescription();
++                if (desc == null) return false;
++                // A wildcard/URI payload alone is not trusted; actual provider type
++                // and temporary read permission are validated before staging.
++                for (int i = 0; i < desc.getMimeTypeCount(); ++i)
++                    if (RemoteDropPolicy.mime(desc.getMimeType(i))
++                        || desc.getMimeType(i).equals(ClipDescription.MIMETYPE_TEXT_URILIST)
++                        || desc.getMimeType(i).equals("*/*")) return true;
++                return false;
++            }
++            case DragEvent.ACTION_DROP: return accept(event);
++            default: return true;
++        }
++    }
++    private boolean accept(DragEvent event) {
++        if (!available() || pending != null) return false;
++        ClipData data = event.getClipData();
++        if (data == null || data.getItemCount() < 1 || data.getItemCount() > RemoteDropPolicy.MAX_FILES) {
++            fallback(); return false;
++        }
++        ArrayList<Uri> uris = new ArrayList<>();
++        HashSet<Uri> distinct = new HashSet<>();
++        for (int i = 0; i < data.getItemCount(); ++i) {
++            ClipData.Item item = data.getItemAt(i);
++            Uri uri = item.getUri();
++            // Some providers also attach a display label as text. Ignore it, never
++            // coerce or read a text/intent item, and refuse non-document URIs.
++            if (item.getIntent() != null || uri == null || !"content".equals(uri.getScheme())
++                    || uri.getAuthority() == null || uri.getAuthority().isEmpty()
++                    || DocumentsContract.isTreeUri(uri) || !distinct.add(uri)) {
++                fallback(); return false;
++            }
++            uris.add(uri);
++        }
++        DragAndDropPermissions grant;
++        try { grant = activity.requestDragAndDropPermissions(event); }
++        catch (RuntimeException error) { fallback(); return false; }
++        if (grant == null) { fallback(); return false; }
++        Lease lease = new Lease(grant);
++        pending = lease;
++        try {
++            for (Uri uri : uris) {
++                if (activity.checkUriPermission(uri, Process.myPid(), Process.myUid(),
++                        Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
++                    cancel(); fallback(); return false;
++                }
++            }
++            lease.timeout = () -> { if (pending == lease) { cancel(); fallback(); } };
++            ui.postDelayed(lease.timeout, RemoteDropPolicy.TIMEOUT_MS);
++            confirmation = new AlertDialog.Builder(activity)
++                .setTitle(L10n.isChinese() ? "发送拖入文件" : "Send dropped files")
++                .setMessage(L10n.isChinese()
++                    ? "发送 " + uris.size() + " 个文件到当前已连接的电脑？单个不超过256 MiB，总计不超过512 MiB。"
++                    : "Send " + uris.size() + " file(s) to this connected PC? Up to 256 MiB each, 512 MiB total.")
++                .setNegativeButton(android.R.string.cancel, (d, w) -> cancel())
++                .setPositiveButton(L10n.isChinese() ? "发送" : "Send", (d,w) -> prepare(lease, uris))
++                .setOnCancelListener(d -> cancel()).create();
++            confirmation.show();
++            return true;
++        } catch (RuntimeException e) { cancel(); fallback(); return false; }
++    }
++    private void prepare(Lease lease, List<Uri> uris) {
++        confirmation = null;
++        if (pending != lease || !available()) { cancel(); return; }
++        session.stageDroppedFiles(uris, lease.cancellation, items -> ui.post(() -> {
++            boolean current = pending == lease && available() && !lease.cancellation.isCanceled();
++            if (pending == lease) cancel();
++            if (items == null) { if (current) fallback(); return; }
++            if (!current || !session.enqueueDroppedFiles(items)) SessionDocuments.discard(items);
++            else Toast.makeText(activity, L10n.isChinese() ? "已加入文件发送队列" : "Added to file transfer queue", Toast.LENGTH_SHORT).show();
++        }));
++    }
++    private void fallback() {
++        if (available()) Toast.makeText(activity, L10n.isChinese()
++            ? "无法接收此拖拽文件，请使用菜单中的文件传输选择器。"
++            : "Cannot import this drop. Use the file transfer picker instead.", Toast.LENGTH_LONG).show();
++    }
++    void validate() { if (pending != null && !available()) cancel(); }
++    void cancel() {
++        Lease lease = pending;
++        pending = null;
++        AlertDialog old = confirmation;
++        confirmation = null;
++        if (old != null) old.dismiss();
++        if (lease != null) {
++            if (lease.timeout != null) ui.removeCallbacks(lease.timeout);
++            // Cancellation callbacks may involve provider IPC. Do not wait on UI.
++            // Release the grant even if the provider cannot cancel a read promptly.
++            try { lease.grant.release(); } catch (RuntimeException ignored) { }
++            new Thread(lease.cancellation::cancel, "CrossDesk drop cancel").start();
++        }
++    }
++    void close() { cancel(); target.setOnDragListener(null); }
++}
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionDocuments.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionDocuments.java
+index 1d69947..3b8d5fb 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionDocuments.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionDocuments.java
+@@ -1,6 +1,17 @@
+ package cn.crossdesk.mobile;
+ 
+ import android.content.Context;
++import android.content.ContentResolver;
++import android.os.CancellationSignal;
++import android.os.ParcelFileDescriptor;
++import android.system.Os;
++import android.system.OsConstants;
++import android.provider.DocumentsContract;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Collection;
++import java.util.function.Consumer;
++import java.util.concurrent.RejectedExecutionException;
+ import android.database.Cursor;
+ import android.net.Uri;
+ import android.provider.OpenableColumns;
+@@ -46,6 +57,73 @@ final class SessionDocuments {
+             }
+         });
+     }
++    // A drop grant can expire while a queue waits. Materialize the entire
++    // explicitly confirmed batch before releasing the grant, not per queue item.
++    static final class Staged {
++        final File file;
++        final String name;
++        Staged(File file, String name) { this.file = file; this.name = name; }
++    }
++    static void discard(Collection<Staged> items) {
++        for (Staged item : items) item.file.delete();
++    }
++    void stageDropped(List<Uri> uris, CancellationSignal cancel, Consumer<List<Staged>> done) {
++        try {
++            io.execute(() -> {
++                ArrayList<Staged> staged = new ArrayList<>();
++                List<Staged> result = null;
++                try {
++                    if (closed || cancel.isCanceled() || uris.isEmpty() || uris.size() > RemoteDropPolicy.MAX_FILES)
++                        throw new IOException("Inactive drop");
++                    ContentResolver resolver = context.getContentResolver();
++                    Files.createDirectories(directory.toPath());
++                    long committed = 0;
++                    for (Uri uri : uris) {
++                        cancel.throwIfCanceled();
++                        if (closed || !"content".equals(uri.getScheme()) || DocumentsContract.isTreeUri(uri)
++                                || !RemoteDropPolicy.mime(resolver.getType(uri))) throw new IOException("Unsupported document");
++                        String name = null;
++                        long declared = -1;
++                        try (Cursor c = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
++                                null, null, null, cancel)) {
++                            if (c != null && c.moveToFirst()) {
++                                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
++                                int si = c.getColumnIndex(OpenableColumns.SIZE);
++                                if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni);
++                                if (si >= 0 && !c.isNull(si)) declared = c.getLong(si);
++                            }
++                        }
++                        if (!RemoteDropPolicy.name(name) || declared < -1 || declared > RemoteDropPolicy.MAX_FILE)
++                            throw new IOException("Unsupported metadata");
++                        if (closed) throw new IOException("Session closed");
++                        // No path resolution: only a granted content URI opened read-only.
++                        // Refuse pipes, directories, and streaming/virtual descriptors.
++                        try (ParcelFileDescriptor fd = resolver.openFileDescriptor(uri, "r", cancel)) {
++                            if (fd == null || !OsConstants.S_ISREG(Os.fstat(fd.getFileDescriptor()).st_mode))
++                                throw new IOException("Not a regular document");
++                            long actual = fd.getStatSize();
++                            if (!RemoteDropPolicy.size(actual, committed) || (declared >= 0 && declared != actual)
++                                    || directory.getUsableSpace() < actual + 32L * 1024 * 1024)
++                                throw new IOException("Unsupported file size");
++                            File path = File.createTempFile("drop-", ".part", directory);
++                            staged.add(new Staged(path, name));
++                            // The duplicate owns its FD. The provider descriptor remains managed by its outer scope.
++                            try (InputStream input = new ParcelFileDescriptor.AutoCloseInputStream(
++                                     ParcelFileDescriptor.dup(fd.getFileDescriptor()));
++                                 OutputStream output = new FileOutputStream(path)) {
++                                RemoteDropPolicy.copy(input, output, actual, () -> !closed && !cancel.isCanceled());
++                            }
++                            if (fd.getStatSize() != actual) throw new IOException("File changed");
++                            committed += actual;
++                        }
++                    }
++                    if (!closed && !cancel.isCanceled()) result = staged;
++                } catch (Exception ignored) { /* No URI, provider metadata or contents in logs. */ }
++                if (result == null) discard(staged);
++                done.accept(result);
++            });
++        } catch (RejectedExecutionException closed) { done.accept(null); }
++    }
+     void save(File file,Uri uri,java.util.function.Consumer<Boolean> completion){
+         io.execute(()->{
+             boolean success=false;
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFileList.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFileList.java
+index 742179e..7f864cd 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFileList.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFileList.java
+@@ -132,7 +132,7 @@ final class SessionFileList extends BaseAdapter {
+             status.setText(caption);
+             progress.setVisibility(entry.state == SessionFiles.State.TRANSFERRING ? View.VISIBLE : View.GONE);
+             progress.setProgress(entry.percent);
+-            boolean canRetry = entry.sending() && entry.state == SessionFiles.State.FAILED && retry != null;
++            boolean canRetry = entry.retryable() && entry.state == SessionFiles.State.FAILED && retry != null;
+             action.setVisibility(entry.canSave() || canRetry ? View.VISIBLE : View.GONE);
+             if (action.getVisibility() == View.GONE) return;
+             int color = entry.state == SessionFiles.State.COMPLETED ? ui.blue : ui.red;
+diff --git a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFiles.java b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFiles.java
+index b6cf135..d859a80 100644
+--- a/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFiles.java
++++ b/apps/android/app/src/main/java/cn/crossdesk/mobile/SessionFiles.java
+@@ -16,20 +16,23 @@ final class SessionFiles {
+     static final class Transfer {
+         final int number;
+         final Uri source;
++        final SessionDocuments.Staged staged;
+         String name;
+         State state;
+         int percent;
+         File file;
+         private long wireId;
+ 
+-        private Transfer(int number, Uri source, String name) {
++        private Transfer(int number, Uri source, String name, SessionDocuments.Staged staged) {
+             this.number = number;
+             this.source = source;
++            this.staged = staged;
+             this.name = name;
+             state = sending() ? State.QUEUED : State.TRANSFERRING;
+         }
+ 
+-        boolean sending() { return source != null; }
++        boolean sending() { return source != null || staged != null; }
++        boolean retryable() { return source != null; }
+         boolean canSave() { return file != null && (state == State.COMPLETED || state == State.SAVE_FAILED); }
+ 
+         String status() {
+@@ -55,13 +58,13 @@ final class SessionFiles {
+     private final ArrayDeque<Transfer> pending = new ArrayDeque<>();
+     private final Map<Long, Transfer> incoming = new HashMap<>();
+     private final Map<File, Transfer> received = new HashMap<>();
+-    private final Consumer<Uri> prepare;
++    private final Consumer<Transfer> prepare;
+     private final Consumer<String> changed;
+     private Transfer active, lastSend, lastReceive;
+     private int total, finished, failed;
+     private boolean closed, paused;
+ 
+-    SessionFiles(Consumer<Uri> prepare, Consumer<String> changed) {
++    SessionFiles(Consumer<Transfer> prepare, Consumer<String> changed) {
+         this.prepare = prepare;
+         this.changed = changed;
+     }
+@@ -72,7 +75,7 @@ final class SessionFiles {
+     void enqueue(Collection<Uri> uris) {
+         if (closed || uris.isEmpty()) return;
+         for (Uri uri : uris) {
+-            Transfer item = new Transfer(size() + 1, uri, SessionDocuments.safeName(uri.getLastPathSegment()));
++            Transfer item = new Transfer(size() + 1, uri, SessionDocuments.safeName(uri.getLastPathSegment()), null);
+             history.add(item);
+             pending.addLast(item);
+             total++;
+@@ -80,8 +83,26 @@ final class SessionFiles {
+         next("");
+     }
+ 
++    boolean hasPendingDrop() {
++        if (active != null && active.staged != null) return true;
++        for (Transfer item : pending) if (item.staged != null) return true;
++        return false;
++    }
++
++    boolean enqueueDropped(Collection<SessionDocuments.Staged> items) {
++        if (closed || paused || items.isEmpty()) return false;
++        for (SessionDocuments.Staged staged : items) {
++            Transfer item = new Transfer(size() + 1, null, staged.name, staged);
++            history.add(item);
++            pending.addLast(item);
++            total++;
++        }
++        next("");
++        return true;
++    }
++
+     void retry(Transfer item) {
+-        if (closed || paused || !item.sending() || item.state != State.FAILED ||
++        if (closed || paused || !item.retryable() || item.state != State.FAILED ||
+                 item.number > size() || get(item.number - 1) != item) return;
+         // Re-read the original URI. Native code deletes the staged copy even after a failure.
+         item.state = State.QUEUED;
+@@ -102,7 +123,7 @@ final class SessionFiles {
+         if (!paused && active == null && !pending.isEmpty()) {
+             active = lastSend = pending.removeFirst();
+             active.state = State.READING;
+-            prepare.accept(active.source);
++            prepare.accept(active);
+         }
+         changed.accept(feedback);
+     }
+@@ -136,7 +157,7 @@ final class SessionFiles {
+         if (path != null && received.containsKey(path)) return;
+         Transfer item = incoming.get(id);
+         if (item == null) {
+-            item = new Transfer(size() + 1, null, name);
++            item = new Transfer(size() + 1, null, name, null);
+             history.add(item);
+             incoming.put(id, item);
+         }
+diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
+index 704557c..3b8af15 100644
+--- a/apps/desktop/src/gui/application/gui_application.cpp
++++ b/apps/desktop/src/gui/application/gui_application.cpp
+@@ -73,6 +73,7 @@
+ #include "runtime/display_window_frame.h"
+ #if _WIN32
+ #include <windows.h>
++#include <shellapi.h>
+ #include <GL/gl.h>
+ 
+ #include "platform/path_backend.h"
+@@ -2082,6 +2083,7 @@ struct GuiApplication::SlintUi {
+     transfer_notification::Presentation presentation;
+   };
+   std::map<uint32_t, TransferNotification> transfer_notifications;
++  std::filesystem::path transfer_receipt_directory;
+   std::optional<slint::ComponentHandle<ui::FileTransferNotification>> transfer_window;
+   std::vector<uint32_t> visible_transfer_ids;
+   std::string transfer_details_peer;
+@@ -10022,6 +10024,26 @@ void GuiApplication::SyncClipboardNotification() {
+ #endif
+ }
+ 
++#if defined(_WIN32)
++// Only local fixed-drive, ordinary directories may be opened by the receipt
++// button. Never pass a downloaded file, reparse path, UNC share or URI to Shell.
++static bool IsLocalReceiptDirectory(const std::filesystem::path& directory) {
++  if (!directory.is_absolute() || directory.root_name().native().size() != 2 ||
++      directory.root_name().native()[1] != L':' ||
++      GetDriveTypeW(directory.root_path().c_str()) != DRIVE_FIXED) return false;
++  auto current = directory.root_path();
++  for (const auto& part : directory.relative_path()) {
++    if (part.empty() || part == L"." || part == L"..") return false;
++    current /= part;
++    const auto attributes = GetFileAttributesW(current.c_str());
++    if (attributes == INVALID_FILE_ATTRIBUTES ||
++        !(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
++      return false;
++  }
++  return true;
++}
++#endif
++
+ void GuiApplication::SyncFileTransferNotifications() {
+   using Status = RemoteSession::FileTransferStatus;
+   using namespace transfer_notification;
+@@ -10050,6 +10072,8 @@ void GuiApplication::SyncFileTransferNotifications() {
+   size_t active = 0;
+   FileTransferState::FileCounts totals;
+   bool receiver_at_limit = false;
++  const FileTransferState::FileTransferInfo* receipt = nullptr;
++  ui_->transfer_receipt_directory.clear();
+   ui_->transfer_details_peer.clear();
+   std::erase_if(ui_->transfer_notifications, [&](const auto& item) {
+     const auto& notification = item.second;
+@@ -10064,16 +10088,19 @@ void GuiApplication::SyncFileTransferNotifications() {
+     const auto browser = ui_->file_browsers.find(info.remote_id);
+     const bool in_browser = browser != ui_->file_browsers.end() && browser->second->PresentsTransfers();
+     const bool presented = in_browser && browser->second->PresentsResult(id, info.status);
+-    if (!notification.presentation.ShowNotification(in_browser, presented)) continue;
++    if (!notification.presentation.ShowNotification(in_browser && !info.local_received_receipt,
++                                                      presented && !info.local_received_receipt)) continue;
+     if (info.status == Status::Completed) {
+       if (notification.completed_at == std::chrono::steady_clock::time_point{})
+         notification.completed_at = now;
+-      if (now - notification.completed_at >= std::chrono::seconds(4)) {
++      if (now - notification.completed_at >= std::chrono::seconds(info.local_received_receipt ? 12 : 4)) {
+         notification.presentation.dismissed = true;
+         continue;
+       }
+     }
+     ids.push_back(id);
++    if (info.local_received_receipt && info.status == Status::Completed && !info.file_path.empty())
++      receipt = &info;  // highest local transfer ID among visible receipts
+     receiver_at_limit |= info.receiver_at_limit;
+     info.CountFiles(totals);
+     if (info.status != Status::Failed && info.status != Status::Cancelled && info.status != Status::Completed)
+@@ -10121,7 +10148,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+       (*ui_->clipboard_notification)->window().is_visible() &&
+       ui_->clipboard_notification_display == ui_->transfer_display;
+   const float screen_height = bounds.h / desktop_scale - (clipboard_visible ? 122.0f : 0.0f);
+-  const auto layout = Fit(screen_width, screen_height);
++  const auto layout = Fit(screen_width, screen_height, receipt ? 192.f : kHeight);
+   const bool created = !ui_->transfer_window;
+   if (created) {
+     ui_->transfer_window.emplace(ui::FileTransferNotification::create());
+@@ -10141,6 +10168,13 @@ void GuiApplication::SyncFileTransferNotifications() {
+     window->on_cancel_requested([this] {
+       if (ui_->visible_transfer_ids.size() == 1) CancelFileTransfer(ui_->visible_transfer_ids.front());
+     });
++    window->on_open_folder_requested([this] {
++#if defined(_WIN32)
++      const auto directory = ui_->transfer_receipt_directory;
++      if (IsLocalReceiptDirectory(directory))
++        ShellExecuteW(nullptr, L"explore", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
++#endif
++    });
+     window->window().on_close_requested([dismiss] {
+       dismiss();
+       return slint::CloseRequestResponse::KeepWindowShown;
+@@ -10169,6 +10203,16 @@ void GuiApplication::SyncFileTransferNotifications() {
+   }
+   entry.size = UiText(FormatFileSize(bytes) + " / " + FormatFileSize(total));
+   component->set_entry(entry);
++  component->set_receipt_name(receipt
++      ? UiText(localization::Literal("已接收", localization_language_index_) + " · " + receipt->file_name)
++      : slint::SharedString{});
++  component->set_received_folder(receipt ? UiText(PathToUtf8(receipt->file_path.parent_path())) : slint::SharedString{});
++  component->set_open_folder_text(UiText(localization::Literal("打开文件夹", localization_language_index_)));
++#if defined(_WIN32)
++  if (receipt && IsLocalReceiptDirectory(receipt->file_path.parent_path()))
++    ui_->transfer_receipt_directory = receipt->file_path.parent_path();
++#endif
++  component->set_can_open_folder(!ui_->transfer_receipt_directory.empty());
+   component->set_failure_reason(receiver_at_limit
+       ? UiText(localization::file_receive_limit_reached[localization_language_index_])
+       : slint::SharedString{});
+@@ -10183,7 +10227,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+   component->set_completed(completed);
+   component->set_failed(totals.failed > 0);
+   component->set_cancelled(totals.cancelled && !active);
+-  component->set_can_open(!ui_->transfer_details_peer.empty());
++  component->set_can_open(!receipt && !ui_->transfer_details_peer.empty());
+   component->set_can_cancel(ids.size() == 1 && !first.batch && !first.receiving &&
+       (first.status == Status::Queued || first.status == Status::Sending));
+   component->set_cancel_text(UiText(localization::cancel[localization_language_index_]));
+diff --git a/apps/desktop/src/gui/assets/localization/localization_data.h b/apps/desktop/src/gui/assets/localization/localization_data.h
+index 9b5255a..f84d1c0 100644
+--- a/apps/desktop/src/gui/assets/localization/localization_data.h
++++ b/apps/desktop/src/gui/assets/localization/localization_data.h
+@@ -233,6 +233,8 @@ inline constexpr TranslationRow kTranslationRows[] = {
+   {"文件传输进度", {"文件传输进度", "File Transfer Progress", "Прогресс передачи файлов", "檔案傳輸進度", "ファイル転送の進行状況", "파일 전송 진행", "Dateiübertragungsfortschritt", "Progression du transfert de fichiers", "Progreso de la transferencia de archivos", "Progresso da transferência de arquivos", "Dosya aktarımının ilerlemesi", "התקדמות העברת הקבצים", "Tiến độ truyền tệp", "تقدّم نقل الملفات"}},
+   {"文件保存目录", {"文件保存目录", "Received file directory", "Каталог получаемых файлов", "檔案儲存目錄", "受信ファイルディレクトリ", "수신된 파일 디렉터리", "Verzeichnis der empfangenen Dateien", "Répertoire des fichiers reçus", "Directorio de archivos recibidos", "Diretório de arquivo recebido", "Alınan dosyaların klasörü", "תיקיית הקבצים שהתקבלו", "Thư mục lưu tệp nhận", "مجلد حفظ الملفات"}},
+   {"文件发送进度", {"文件发送进度", "File Sending Progress", "Отправка файла", "檔案傳送進度", "ファイル送信の進行状況", "파일 전송 진행 상황", "Fortschritt beim Senden der Datei", "Progression de l'envoi du fichier", "Progreso del envío de archivos", "Progresso do envio de arquivos", "Dosya gönderiminin ilerlemesi", "התקדמות שליחת הקבצים", "Tiến độ gửi tệp", "تقدّم إرسال الملفات"}},
++  {"已接收", {"已接收", "Received", "Получено", "已接收", "受信済み", "받음", "Empfangen", "Reçu", "Recibido", "Recebido", "Alındı", "התקבל", "Đã nhận", "تم الاستلام"}},
++  {"打开文件夹", {"打开文件夹", "Open folder", "Открыть папку", "開啟資料夾", "フォルダーを開く", "폴더 열기", "Ordner öffnen", "Ouvrir le dossier", "Abrir carpeta", "Abrir pasta", "Klasörü aç", "פתיחת תיקייה", "Mở thư mục", "فتح المجلد"}},
+   {"文件接收保存路径", {"文件接收保存路径", "File Transfer Save Path", "Путь сохранения файлов", "檔案接收儲存路徑", "ファイル転送の保存パス", "파일 전송 저장 경로", "Speicherpfad für die Dateiübertragung", "Chemin d'enregistrement du transfert de fichiers", "Ruta para guardar la transferencia de archivos", "Caminho para salvar transferência de arquivos", "Alınan dosyaların kayıt yolu", "נתיב שמירה לקבצים שמתקבלים", "Đường dẫn lưu tệp nhận", "مسار حفظ الملفات المستلمة"}},
+   {"文件接收进度", {"文件接收进度", "File Receiving Progress", "Получение файла", "檔案接收進度", "ファイル受信進捗状況", "파일 수신 진행 상황", "Fortschritt des Dateiempfangs", "Progression de la réception des fichiers", "Progreso de recepción de archivos", "Progresso do recebimento de arquivos", "Dosya alımının ilerlemesi", "התקדמות קבלת הקבצים", "Tiến độ nhận tệp", "تقدّم استلام الملفات"}},
+   {"断开", {"断开", "Disconnect", "Отключить", "斷開", "切断", "연결 끊기", "Trennen", "Déconnecter", "Desconectar", "Desconectar", "Bağlantıyı kes", "ניתוק", "Ngắt kết nối", "قطع الاتصال"}},
+diff --git a/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp b/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp
+index 9589c59..d0e87ce 100644
+--- a/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp
++++ b/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp
+@@ -367,7 +367,20 @@ void FileTransferManager::UpdateReceiveProgress(
+   info.sent_bytes = progress.received;
+   switch (progress.status) {
+     case file_transfer::ReceiveStatus::Receiving: info.status = Status::Receiving; break;
+-    case file_transfer::ReceiveStatus::Completed: info.status = Status::Completed; break;
++    case file_transfer::ReceiveStatus::Completed:
++      info.status = Status::Completed;
++#if defined(_WIN32)
++      // A direct incoming file was previously hidden by default. Show a local
++      // receipt only after the engine has published it, using the actual
++      // (possibly collision-renamed) local path, never a remote-supplied path.
++      if (!info.parent_id && !info.notify_locally && !progress.published_path.empty()) {
++        info.local_received_receipt = true;
++        info.notify_locally = true;
++        info.file_path = progress.published_path;
++        info.file_name = PathToUtf8(info.file_path.filename());
++      }
++#endif
++      break;
+     case file_transfer::ReceiveStatus::Failed:
+       LOG_WARN("File receive failed: id={} reason={} received={} total={}", progress.id,
+                progress.failure, progress.received, progress.total);
+diff --git a/apps/desktop/src/gui/features/file_transfer/transfer_notification_layout.h b/apps/desktop/src/gui/features/file_transfer/transfer_notification_layout.h
+index eddedd3..0f9e7f6 100644
+--- a/apps/desktop/src/gui/features/file_transfer/transfer_notification_layout.h
++++ b/apps/desktop/src/gui/features/file_transfer/transfer_notification_layout.h
+@@ -23,9 +23,9 @@ struct Layout {
+   size_t capacity() const { return rows * columns; }
+ };
+ 
+-inline Layout Fit(float width, float height) {
++inline Layout Fit(float width, float height, float preferred_height = kHeight) {
+   const float card_width = std::min(kWidth, std::max(1.0f, width - 2 * kMargin));
+-  const float card_height = std::min(kHeight, std::max(1.0f, height - 2 * kMargin));
++  const float card_height = std::min(preferred_height, std::max(1.0f, height - 2 * kMargin));
+   const auto count = [](float available, float card) {
+     return static_cast<size_t>(std::max(1.0f, (available - 2 * kMargin + kGap) / (card + kGap)));
+   };
+diff --git a/apps/desktop/src/gui/runtime/remote_session.h b/apps/desktop/src/gui/runtime/remote_session.h
+index 85ac423..43056d0 100644
+--- a/apps/desktop/src/gui/runtime/remote_session.h
++++ b/apps/desktop/src/gui/runtime/remote_session.h
+@@ -106,6 +106,7 @@ struct FileTransferState {
+     bool notify_locally = true;
+     bool receiver_at_limit = false;
+     std::optional<BatchProgress> batch;
++    bool local_received_receipt = false;
+ 
+     bool Transferring() const {
+       return status == FileTransferStatus::Sending || status == FileTransferStatus::Receiving;
+diff --git a/apps/desktop/src/gui/ui/file_transfer_notification.slint b/apps/desktop/src/gui/ui/file_transfer_notification.slint
+index dff23a7..ad7ba50 100644
+--- a/apps/desktop/src/gui/ui/file_transfer_notification.slint
++++ b/apps/desktop/src/gui/ui/file_transfer_notification.slint
+@@ -24,6 +24,11 @@ export component FileTransferNotification inherits Window {
+     in property <bool> can-cancel;
+     in property <string> cancel-text;
+     in property <bool> can-open;
++    in property <string> receipt-name;
++    in property <string> received-folder;
++    in property <string> open-folder-text;
++    in property <bool> can-open-folder;
++    callback open-folder-requested;
+     callback open-requested;
+     callback dismissed;
+     callback cancel-requested;
+@@ -107,6 +112,24 @@ export component FileTransferNotification inherits Window {
+             font-size: ImGuiFontStyle.body; vertical-alignment: center;
+             wrap: word-wrap; overflow: elide;
+         }
++        if root.receipt-name != "": Text {
++            x: 16px; y: 132px; width: parent.width - 32px; height: 18px;
++            text: root.receipt-name; color: WorkbenchStyle.success;
++            font-size: ImGuiFontStyle.body; overflow: elide;
++        }
++        if root.receipt-name != "": HorizontalLayout {
++            x: 16px; y: 154px; width: parent.width - 32px; height: 30px; spacing: 8px;
++            Text {
++                text: root.received-folder; color: WorkbenchStyle.muted;
++                font-size: ImGuiFontStyle.body; wrap: word-wrap; overflow: elide;
++                horizontal-stretch: 1; vertical-alignment: center;
++            }
++            if root.can-open-folder: WorkbenchButton {
++                width: 104px; horizontal-stretch: 0;
++                text: root.open-folder-text; text-size: ImGuiFontStyle.body;
++                clicked => { root.open-folder-requested(); }
++            }
++        }
+         if root.failure-reason == "": HorizontalLayout {
+             x: 16px; y: 100px; width: parent.width - 32px; height: 24px; spacing: 12px;
+             Text {
+diff --git a/libs/controller/include/file_transfer_core.h b/libs/controller/include/file_transfer_core.h
+index 9814e65..0ee8d65 100644
+--- a/libs/controller/include/file_transfer_core.h
++++ b/libs/controller/include/file_transfer_core.h
+@@ -60,6 +60,8 @@ struct ReceiveState {
+   uint64_t total = 0, received = 0;
+   ReceiveStatus status = ReceiveStatus::Receiving;
+   const char* failure = "";
++  // Local-only; set only after successful no-overwrite publication.
++  std::filesystem::path published_path{};
+ };
+ 
+ class Session {
+@@ -389,7 +391,8 @@ class Session {
+   };
+   void NotifyReceive(uint32_t id, const Incoming& file, ReceiveStatus status, const char* failure = "") {
+     if (receive_progress_)
+-      receive_progress_({id, file.name, file.total, file.received, status, failure});
++      receive_progress_({id, file.name, file.total, file.received, status, failure,
++                         status == ReceiveStatus::Completed ? file.path : std::filesystem::path{}});
+   }
+   FileTransferAck ReceiveLocked(const FileChunkView& chunk, size_t size, Clock::time_point now) {
+     const auto& h = chunk.header;
