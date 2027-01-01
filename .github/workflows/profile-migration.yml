@@ -1,0 +1,56 @@
+name: NetherDesk private profile migration benign native fixture
+on:
+  push:
+    branches: [fix/private-profile-migration]
+    paths:
+      - 'netherdesk/Migrate-NetherDeskData.ps1'
+      - 'netherdesk/tests/profile_migration*'
+      - '.github/workflows/profile-migration.yml'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Build metadata-only native ACL checker
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /std:c++17 /W4 netherdesk\tests\profile_migration_acl.cpp advapi32.lib /Fe:acl-probe.exe
+          if errorlevel 1 exit /b 1
+      - name: Test Windows PowerShell 5.1 under a disposable non-admin account
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $folder=Join-Path $env:SystemDrive ('\NDMigrationCI-'+[Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          $account='ndfixture'+[Guid]::NewGuid().ToString('N').Substring(0,7)
+          $secret='A!7'+[Guid]::NewGuid().ToString('N')+[Guid]::NewGuid().ToString('N')
+          $localPassword=ConvertTo-SecureString $secret -AsPlainText -Force
+          $u=New-LocalUser -Name $account -Password $localPassword -Description 'Disposable synthetic NTFS migration fixture'
+          try {
+            $users=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            if(!(@(Get-LocalGroupMember -SID $users|Where-Object {$_.SID -eq $u.SID}).Count)){Add-LocalGroupMember -SID $users -Member $u}
+            $acl=Get-Acl -LiteralPath $folder
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($u.SID,[System.Security.AccessControl.FileSystemRights]::Modify,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
+            Set-Acl -LiteralPath $folder -AclObject $acl
+            Copy-Item -LiteralPath @('.\netherdesk\Migrate-NetherDeskData.ps1','.\netherdesk\tests\profile_migration_fixture.ps1','.\acl-probe.exe') -Destination $folder
+            Set-Content -LiteralPath (Join-Path $folder 'foreign-owner.bin') -Value 'synthetic parent-owned file'
+            $cred=[pscredential]::new(('.\'+$account),$localPassword)
+            $ps=Join-Path $PSHOME 'powershell.exe'
+            $script=Join-Path $folder 'profile_migration_fixture.ps1'
+            $stdout=Join-Path $env:RUNNER_TEMP 'ndfixture-stdout.txt'
+            $stderr=Join-Path $env:RUNNER_TEMP 'ndfixture-stderr.txt'
+            $p=Start-Process -FilePath $ps -ArgumentList ('-NoProfile -NonInteractive -File "'+$script+'"') -WorkingDirectory $folder -Credential $cred -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            Get-Content -LiteralPath $stdout
+            Get-Content -LiteralPath $stderr
+            if($p.ExitCode -ne 0){throw 'Ordinary-user synthetic fixture failed.'}
+          } finally {
+            Remove-LocalUser -Name $account -ErrorAction SilentlyContinue
+            $secret=$null
+          }
