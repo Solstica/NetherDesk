@@ -1,5 +1,7 @@
 # NetherDesk extremely weak relay office experiment
 
+> Integrated package: prefer Start-NetherDesk.ps1 or Start-NetherDesk-Menu.cmd. Numeric traces now require explicit -Trace; private endpoint logging is disabled by this package's launchers. This prior experiment description otherwise remains applicable.
+
 This independent Windows development branch preserves all service hardening,
 pairing, input, SRTP, codec choices, drivers, and WAN Office features. No Android
 upgrade is needed. Ordinary builds remain unchanged unless the user explicitly

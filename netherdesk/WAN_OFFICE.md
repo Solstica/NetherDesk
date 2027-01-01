@@ -1,4 +1,6 @@
 # NetherDesk WAN 办公（实验，Windows 发送端）
+
+> Integrated package: prefer Start-NetherDesk.ps1 or Start-NetherDesk-Menu.cmd. Numeric traces now require explicit -Trace; private endpoint logging is disabled by this package's launchers. This prior experiment description otherwise remains applicable.
     
 本实验从保留平板完整键盘接管的分支继续，**不需要换 Android APK**。目标不是给公共 TURN 增加节点，而是给已有 TURN 路径限制可控的媒体负载、可选地缩短原始帧准入等待，同时得到可定位卡顿的真实计数。默认原版行为。没有实网证据前不称提速。
 

@@ -1,5 +1,7 @@
 # Native sender and matched feedback loop (developer lab)
 
+> Integrated package: prefer Start-NetherDesk.ps1 or Start-NetherDesk-Menu.cmd. Numeric traces now require explicit -Trace; private endpoint logging is disabled by this package's launchers. This prior experiment description otherwise remains applicable.
+
 This branch starts at the source-only GCC feedback lab `9d1011178527d47b5fc435db78943e2d8d14b613`, derived from the weak-relay/security baseline `86e1c2c06efb7ed30dec38178b3530148760e4f1`. Upstream locked CrossDesk/MiniRTC commits and original service hardening are unchanged. The branch adds **diagnostic counters only** to the production sender, not a new transport, rate estimator, queue/RTX/FEC rule, or security setting.
 
 ## What is real in this laboratory?

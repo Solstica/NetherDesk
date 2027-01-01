@@ -13,7 +13,9 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False, low_bandwidth_office=False, padding_trace=False, input_recovery=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False, low_bandwidth_office=False, padding_trace=False, input_recovery=False, private_turn=False):
+    if private_turn and not (keyboard_redirection and wan_office and service_hardening and low_bandwidth_office):
+        raise ValueError("private TURN requires the locked weak-relay and security baseline")
     if input_recovery and not (service_hardening and padding_trace):
         raise ValueError("input recovery requires the exact hardened padding trace baseline")
     if padding_trace and not low_bandwidth_office:
@@ -79,6 +81,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
     if padding_trace:
         git(dest/path, "apply", "--check", HERE/"padding-trace.patch")
         git(dest/path, "apply", "--index", HERE/"padding-trace.patch")
+    if private_turn:
+        git(dest/path, "apply", "--check", HERE/"private-turn-minirtc.patch")
+        git(dest/path, "apply", "--index", HERE/"private-turn-minirtc.patch")
     if lan_diagnostics or keyboard_shortcuts or workstation_controls or keyboard_redirection:
         git(dest,"apply","--check",HERE/"lan-diagnostics.patch")
         git(dest,"apply","--index",HERE/"lan-diagnostics.patch")
@@ -102,6 +107,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
     if service_hardening:
         git(dest, "apply", "--check", HERE/"service-hardening.patch")
         git(dest, "apply", "--index", HERE/"service-hardening.patch")
+    if private_turn:
+        git(dest, "apply", "--check", HERE/"private-turn-desktop.patch")
+        git(dest, "apply", "--index", HERE/"private-turn-desktop.patch")
     if input_recovery:
         git(dest, "apply", "--check", HERE/"input-recovery.patch")
         git(dest, "apply", "--index", HERE/"input-recovery.patch")
@@ -133,8 +141,9 @@ def main():
     parser.add_argument("--low-bandwidth-office", action="store_true", help="opt-in temporary weak-relay spatial ceiling and aggregate diagnostics")
     parser.add_argument("--padding-trace", action="store_true", help="aggregate trace-only sender/generation/feedback counters; no bitrate behavior change")
     parser.add_argument("--input-recovery", action="store_true", help="correct pre-injection service mouse denial bookkeeping only")
+    parser.add_argument("--private-turn", action="store_true", help="explicit native ID private TURN trial; public ticket/full SRTP retained")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening,args.low_bandwidth_office,args.padding_trace,args.input_recovery)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening,args.low_bandwidth_office,args.padding_trace,args.input_recovery,args.private_turn)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0

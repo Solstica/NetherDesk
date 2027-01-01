@@ -59,7 +59,7 @@ Ordinary GUI launch keeps all transport experiments disabled. To keep the
 previous chosen WeakLink/padding trace profile, use the existing script:
 
 ```powershell
-powershell -NoProfile -File .\Start-WanOffice.ps1 -Mode WeakLink
+powershell -NoProfile -File .\Start-WanOffice.ps1 -Mode WeakLink -Trace
 ```
 
 Use existing Android package unchanged. The separately reviewed elevation

@@ -1,0 +1,290 @@
+diff --git a/src/api/minirtc.h b/src/api/minirtc.h
+index 3ec88f1..9de0f54 100644
+--- a/src/api/minirtc.h
++++ b/src/api/minirtc.h
+@@ -112,6 +112,13 @@ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(
+     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,
+     const char* proxy);
+ 
++/// Native ID peers only; preserve signaling, ticket validation and ICE auth.
++/// Requires full SRTP and a compatible TURN mode; no full network proxy.
++/// Invalid/expired overrides fail rather than silently falling back.
++MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithLocalTurn(
++    const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,
++    const char* signaling_proxy, const MiniRtcLocalTurnConfig* local_turn);
++
+ /// Store this peer's ICE history in <directory>/ice-paths-v1. Set before
+ /// initialization. The UTF-8 directory is resolved and copied at call time.
+ /// If unset, MiniRTC uses the minirtc subdirectory of the user cache.
+diff --git a/src/api/minirtc_types.h b/src/api/minirtc_types.h
+index db58bc4..974d10c 100644
+--- a/src/api/minirtc_types.h
++++ b/src/api/minirtc_types.h
+@@ -775,6 +775,22 @@ typedef struct MiniRtcNetworkProxy {
+   const char* password;
+ } MiniRtcNetworkProxy;
+ 
++// Experimental local-only TURN override. All byte ranges are copied during
++// peer creation. The caller supplies short-lived allocation credentials, not
++// a provider master key. No change to MiniRtcParams or its ABI.
++enum { MiniRtcLocalTurnVersion = 1 };
++typedef struct MiniRtcLocalTurnConfig {
++  size_t struct_size;
++  uint32_t version;
++  const char* url;
++  size_t url_size;
++  const char* username;
++  size_t username_size;
++  const char* password;
++  size_t password_size;
++  int64_t expires_at;
++} MiniRtcLocalTurnConfig;
++
+ /// Results of a signaling proxy connectivity check.
+ typedef enum MiniRtcProxyCheckResult {
+   MiniRtcProxyWssReady = 0, MiniRtcProxyInvalid = -1, MiniRtcProxyConnectionFailed = -2,
+diff --git a/src/ice/ice_server_config.h b/src/ice/ice_server_config.h
+index 1b0c5f7..47e6106 100644
+--- a/src/ice/ice_server_config.h
++++ b/src/ice/ice_server_config.h
+@@ -92,6 +92,7 @@ struct IceServerConfiguration {
+   std::shared_ptr<const NetworkProxy> proxy;  // Local configuration, never supplied by signaling.
+   std::string path_cache_scope;  // Local signaling service, independent of rotating ICE credentials.
+   std::string path_cache_directory;  // Set locally by the embedding application.
++  bool local_turn_override = false;  // Local-only, never read from signaling.
+ 
+   bool Fresh(int64_t now = IceUnixTime()) const {
+     if (expires_at <= now + 5) return false;
+diff --git a/src/ice/netherdesk_local_turn.h b/src/ice/netherdesk_local_turn.h
+new file mode 100644
+index 0000000..7460017
+--- /dev/null
++++ b/src/ice/netherdesk_local_turn.h
+@@ -0,0 +1,62 @@
++// NetherDesk experimental local-only TURN policy. GPL-3.0.
++#pragma once
++#include <string_view>
++#include <optional>
++#include "ice_server_config.h"
++
++namespace minirtc {
++// Short-lived allocation credentials only. Never accept provider API/master keys
++// as a separate credential type or serialize this endpoint to signaling.
++inline bool LocalTurnToken(std::string_view value) {
++  return !value.empty() && value.size() <= 512 &&
++      std::all_of(value.begin(), value.end(), [](unsigned char c) {
++        return c >= 0x21 && c <= 0x7e;
++      });
++}
++inline bool LocalTurnExpiry(int64_t expiry, int64_t now) {
++  return now > 0 && expiry > now && expiry - now > 5 &&
++         expiry - now <= 24 * 60 * 60;
++}
++inline std::optional<IceServerEndpoint> MakeLocalTurnOverride(
++    std::string_view url, std::string_view user, std::string_view password,
++    int64_t expiry, int64_t now = IceUnixTime()) {
++  IceServerEndpoint endpoint;
++  if (url.empty() || url.size() > 512 || !LocalTurnToken(user) ||
++      !LocalTurnToken(password) || !LocalTurnExpiry(expiry, now) ||
++      !ParseIceServerUrl(std::string(url), endpoint) || !endpoint.turn ||
++      endpoint.tls) return {};
++  endpoint.username = user;
++  endpoint.password = password;
++  endpoint.expires_at = expiry;
++  return endpoint;
++}
++inline bool ApplyLocalTurnOverride(IceServerConfiguration& ticket,
++    const IceServerEndpoint& local, MiniRtcTurnMode mode, bool srtp,
++    bool full_proxy, bool native_peer, int64_t now = IceUnixTime()) {
++  // A real public ticket is still required; never construct/extend one locally.
++  // Reject expired, incompatible and legacy peer policies, without public fallback.
++  if (now <= 0 || now > INT64_MAX - 5 || !ticket.Fresh(now) ||
++      ticket.id.empty() || ticket.local_turn_override || full_proxy ||
++      ticket.proxy || !native_peer || !srtp || local.tls ||
++      !IceTurnTransportAllowed(local, mode) || local.host.empty() ||
++      !local.port || !LocalTurnToken(local.username) ||
++      !LocalTurnToken(local.password) || !LocalTurnExpiry(local.expires_at, now))
++    return false;
++  auto replacement = ticket;
++  replacement.servers.erase(
++      std::remove_if(replacement.servers.begin(), replacement.servers.end(),
++                     [](const auto& endpoint) { return endpoint.turn; }),
++      replacement.servers.end());
++  replacement.servers.push_back(local);
++  replacement.path_cache_scope.clear();
++  replacement.path_cache_directory.clear();
++  replacement.local_turn_override = true;
++  if (!replacement.Fresh(now)) return false;
++  ticket = std::move(replacement);
++  return true;
++}
++inline bool LocalTurnAcceptsSrtp(bool enabled, bool media_fingerprint,
++                                 bool audio_data) {
++  return enabled && media_fingerprint && audio_data;
++}
++}  // namespace minirtc
+diff --git a/src/pc/peer_connection.cpp b/src/pc/peer_connection.cpp
+index 380ff22..768dbcb 100644
+--- a/src/pc/peer_connection.cpp
++++ b/src/pc/peer_connection.cpp
+@@ -1,4 +1,5 @@
+ #include "peer_connection.h"
++#include "../ice/netherdesk_local_turn.h"
+ #include "video_frame_rate.h"
+ 
+ #if defined(__APPLE__)
+@@ -239,6 +240,7 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
+   }
+ 
+   network_proxy_ = params.network_proxy;
++  local_turn_override_ = params.local_turn_override;
+   connection_info_.starting_bitrates = starting_bitrates;
+   connection_info_.disable_receiver_padding_probing =
+       disable_receiver_padding_probing;
+@@ -878,6 +880,15 @@ bool PeerConnection::BuildConnectionInfo(const json& ice,
+   if (!network_proxy_)
+     config.servers.erase(std::remove_if(config.servers.begin(), config.servers.end(),
+         [](const auto& server) { return server.tls; }), config.servers.end());
++  if (local_turn_override_) {
++    if (!ApplyLocalTurnOverride(config, *local_turn_override_, info.turn_mode,
++                                info.enable_srtp, static_cast<bool>(network_proxy_),
++                                remote_user_id.find("web") == std::string::npos)) {
++      LOG_WARN("Local TURN session refused by security/expiry policy");
++      return false;
++    }
++    LOG_INFO("Local TURN override enabled for native ID session");
++  }
+   if (MiniRtcIsRelayOnly(info.turn_mode) &&
+       std::none_of(config.servers.begin(), config.servers.end(),
+                    [&](const auto& server) {
+@@ -892,9 +903,11 @@ bool PeerConnection::BuildConnectionInfo(const json& ice,
+       "Using per-connection ICE configuration, endpoints [{}], expires [{}]",
+       config.servers.size(), config.expires_at);
+   config.proxy = network_proxy_;
+-  config.path_cache_scope =
+-      cfg_signal_server_ip_ + ":" + std::to_string(signal_server_port_);
+-  config.path_cache_directory = ice_path_cache_directory_;
++  if (!config.local_turn_override) {
++    config.path_cache_scope =
++        cfg_signal_server_ip_ + ":" + std::to_string(signal_server_port_);
++    config.path_cache_directory = ice_path_cache_directory_;
++  }
+   info.ice_config = std::move(config);
+   return true;
+ }
+diff --git a/src/pc/peer_connection.h b/src/pc/peer_connection.h
+index 53a13e2..a2a979d 100644
+--- a/src/pc/peer_connection.h
++++ b/src/pc/peer_connection.h
+@@ -43,6 +43,7 @@ typedef struct {
+ 
+   std::string signaling_proxy;
+   std::shared_ptr<const NetworkProxy> network_proxy;
++  std::shared_ptr<const IceServerEndpoint> local_turn_override;
+   std::string signal_server_ip;
+   int signal_server_port;
+   bool hardware_acceleration;
+@@ -218,6 +219,7 @@ class PeerConnection {
+   std::string cfg_signal_server_ip_;
+   std::string cfg_signal_server_port_;
+   std::shared_ptr<const NetworkProxy> network_proxy_;
++  std::shared_ptr<const IceServerEndpoint> local_turn_override_;
+   std::string cfg_hardware_acceleration_;
+   std::string cfg_native_video_output_;
+   std::string cfg_av1_encoding_;
+diff --git a/src/rtc/minirtc_inner.cpp b/src/rtc/minirtc_inner.cpp
+index 21b0383..a711f54 100644
+--- a/src/rtc/minirtc_inner.cpp
++++ b/src/rtc/minirtc_inner.cpp
+@@ -12,6 +12,7 @@
+ #include <system_error>
+ 
+ #include "ice_agent.h"
++#include "../ice/netherdesk_local_turn.h"
+ #include "log.h"
+ #include "minirtc.h"
+ #include "native_video_frame.h"
+@@ -170,6 +171,40 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams* params,
+   }
+ }
+ 
++MiniRtcPeerPtr* MiniRtcCreatePeerWithLocalTurn(
++    const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec,
++    const char* signaling_proxy, const MiniRtcLocalTurnConfig* config) {
++  startup_error = {MiniRtcStartupPeerCreationFailed, 0};
++#ifdef USE_LIBDATACHANNEL_CONNECTION
++  // This experiment has been scoped to the native MiniRTC transport.
++  (void)params; (void)log_directory; (void)codec; (void)signaling_proxy; (void)config;
++  return nullptr;
++#else
++  if (!params || params->use_cfg_file || !params->enable_srtp || !config ||
++      config->struct_size < sizeof(*config) ||
++      config->version != MiniRtcLocalTurnVersion || !config->url ||
++      !config->username || !config->password ||
++      !config->url_size || config->url_size > 512 ||
++      !config->username_size || config->username_size > 512 ||
++      !config->password_size || config->password_size > 512) return nullptr;
++  try {
++    auto endpoint = minirtc::MakeLocalTurnOverride(
++        {config->url, config->url_size}, {config->username, config->username_size},
++        {config->password, config->password_size}, config->expires_at);
++    if (!endpoint || !minirtc::IceTurnTransportAllowed(*endpoint, params->turn_mode))
++      return nullptr;
++    auto local = std::make_shared<const minirtc::IceServerEndpoint>(std::move(*endpoint));
++    auto* peer = MiniRtcCreatePeerWithSignalingProxy(params, log_directory, codec,
++                                                     signaling_proxy);
++    if (peer) peer->pc_params.local_turn_override = std::move(local);
++    return peer;
++  } catch (...) {
++    RecordStartupException(MiniRtcStartupPeerCreationFailed);
++    return nullptr;
++  }
++#endif
++}
++
+ int MiniRtcCheckNetworkProxy(const MiniRtcNetworkProxy* config, const char* host, int port) {
+   if (!config || config->struct_size < sizeof(*config) || config->version != MiniRtcNetworkProxyVersion || !host || port < 1 || port > 65535)
+     return MiniRtcProxyInvalid;
+diff --git a/src/transport/ice_transport.cpp b/src/transport/ice_transport.cpp
+index 16d04bf..b29e81a 100644
+--- a/src/transport/ice_transport.cpp
++++ b/src/transport/ice_transport.cpp
+@@ -1,5 +1,6 @@
+ #include "netherdesk_office_relay.h"
+ #include "ice_transport.h"
++#include "../ice/netherdesk_local_turn.h"
+ #include "video_frame_rate.h"
+ 
+ #include <algorithm>
+@@ -409,6 +410,7 @@ int IceTransport::InitIceTransmission(
+     const IceServerConfiguration& ice_config) {
+   if (!direct_policy_.enabled() && !ice_config.Fresh()) return -1;
+   using_network_proxy_ = static_cast<bool>(ice_config.proxy);
++  require_local_turn_srtp_ = ice_config.local_turn_override;
+   ice_agent_ = std::make_unique<IceAgent>(
+       offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
+       enable_srtp_, ice_config, direct_policy_,
+@@ -1651,6 +1653,11 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
+   }
+   const bool enable_srtp = enable_srtp_ && remote_has_fingerprint;
+   const bool audio_data_srtp = enable_srtp && *capability;
++  if (require_local_turn_srtp_ &&
++      !LocalTurnAcceptsSrtp(enable_srtp_, remote_has_fingerprint, *capability)) {
++    LOG_ERROR("Local TURN requires media and audio/data SRTP");
++    return false;
++  }
+   if (direct_policy_.enabled() && (!enable_srtp || !audio_data_srtp)) {
+     if (direct_error_) direct_error_(MiniRtcDirectRequiredCryptoUnsupported);
+     return false;
+diff --git a/src/transport/ice_transport.h b/src/transport/ice_transport.h
+index 9e21933..67124b2 100644
+--- a/src/transport/ice_transport.h
++++ b/src/transport/ice_transport.h
+@@ -241,6 +241,7 @@ class IceTransport {
+   bool use_trickle_ice_ = true;
+   bool use_reliable_ice_ = false;
+   bool using_network_proxy_ = false;
++  bool require_local_turn_srtp_ = false;
+   MiniRtcTurnMode turn_mode_ = MiniRtcTurnDisabled;
+   bool enable_srtp_ = true;
+   bool audio_data_srtp_enabled_ = false;
