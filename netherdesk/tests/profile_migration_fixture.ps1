@@ -35,10 +35,10 @@ $badFile=Join-Path $bad 'trusted-devices\devices.json'
 $badServer=Join-Path $bad 'server_identities.json'
 # Benign synthetic-only negative. No real application or real user data.
 foreach($file in @($badFile,$badServer)){
-  $acl=Get-Acl -LiteralPath $file
+  $acl=[IO.File]::GetAccessControl($file,[System.Security.AccessControl.AccessControlSections]::Access)
   $everyone=[System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
   $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone,[System.Security.AccessControl.FileSystemRights]::Read,[System.Security.AccessControl.AccessControlType]::Allow))
-  Set-Acl -LiteralPath $file -AclObject $acl
+  [IO.File]::SetAccessControl($file,$acl)
   Probe $file file refuse
 }
 $oldHash=@{};$oldAcl=@{}
