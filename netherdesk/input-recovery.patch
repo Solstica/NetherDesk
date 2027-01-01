@@ -1,0 +1,46 @@
+--- a/apps/desktop/src/gui/features/devices/session_device_manager.cpp
++++ b/apps/desktop/src/gui/features/devices/session_device_manager.cpp
+@@ -40,6 +40,7 @@
+ #include "platform/windows/privacy/privacy_display_off.h"
+ #include "platform/windows/screen_capturer/screen_capturer_win.h"
+ #include "platform/windows/service/interactive_desktop.h"
++#include "platform/windows/service/netherdesk_input_recovery.h"
+ #include "service_host.h"
+ #include "session_helper_shared.h"
+ #endif
+@@ -664,9 +665,10 @@
+     // These failures precede injection. A repeated down must still
+     // preserve any earlier press whose release has not been confirmed.
+     const auto error = json.value("error", "");
+-    if (error == "pipe_unavailable" || error == "pipe_connect_failed" ||
+-        error == "unknown_command" || error == "invalid_mouse_flag")
+-      service_mouse_buttons_ = previous_buttons;
++    // The hardened local service admission can reject before any IPC.
++    // Never invent a newly-held service button for a denied down. Older
++    // genuinely applied or uncertain downs remain tracked until released.
++    service_mouse_buttons_ = ServiceMouseDownMaskAfterReply(previous_buttons, bit, error);
+   } else if (json.value("ok", false)) {
+     service_mouse_buttons_ &= ~bit;
+   }
+--- /dev/null
++++ b/apps/desktop/src/platform/windows/service/netherdesk_input_recovery.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++#include <string_view>
++
++namespace crossdesk {
++// A previously known/uncertain press must never be cleared by a denied
++// repeat. service_input_denied is emitted before any input IPC by the
++// hardened QueryDesktopInput gate. Only a confirmed pre-injection rejection
++// can roll back this new attempt; all other failures retain it for cleanup.
++constexpr unsigned ServiceMouseDownMaskAfterReply(unsigned previous_buttons,
++                                                  unsigned attempted_bit,
++                                                  std::string_view error) {
++  return error == "pipe_unavailable" || error == "pipe_connect_failed" ||
++                 error == "unknown_command" || error == "invalid_mouse_flag" ||
++                 error == "service_input_denied"
++             ? previous_buttons
++             : previous_buttons | attempted_bit;
++}
++}  // namespace crossdesk

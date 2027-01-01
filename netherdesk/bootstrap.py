@@ -13,7 +13,9 @@ def git(cwd, *args, capture=False):
     return subprocess.run(["git", "-C", str(cwd), *map(str, args)], check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
-def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False, low_bandwidth_office=False, padding_trace=False):
+def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboard_shortcuts=False, workstation_controls=False, keyboard_redirection=False, wan_office=False, service_hardening=False, low_bandwidth_office=False, padding_trace=False, input_recovery=False):
+    if input_recovery and not (service_hardening and padding_trace):
+        raise ValueError("input recovery requires the exact hardened padding trace baseline")
     if padding_trace and not low_bandwidth_office:
         raise ValueError("padding trace requires the locked weak-relay and security baseline")
     if low_bandwidth_office and not (wan_office and service_hardening):
@@ -100,6 +102,9 @@ def build(dest, cache=None, wan_experiment=False, lan_diagnostics=False, keyboar
     if service_hardening:
         git(dest, "apply", "--check", HERE/"service-hardening.patch")
         git(dest, "apply", "--index", HERE/"service-hardening.patch")
+    if input_recovery:
+        git(dest, "apply", "--check", HERE/"input-recovery.patch")
+        git(dest, "apply", "--index", HERE/"input-recovery.patch")
     shutil.copy2(HERE.parent/"README.md", dest/"README.md")
     # Copy only tracked overlay files, not local test outputs, secrets or untracked additions.
     paths = git(HERE.parent, "ls-files", "-z", "--", "netherdesk", capture=True).split("\0")
@@ -127,8 +132,9 @@ def main():
     parser.add_argument("--service-hardening", action="store_true", help="apply defensive Windows service authorization and protected deployment checks")
     parser.add_argument("--low-bandwidth-office", action="store_true", help="opt-in temporary weak-relay spatial ceiling and aggregate diagnostics")
     parser.add_argument("--padding-trace", action="store_true", help="aggregate trace-only sender/generation/feedback counters; no bitrate behavior change")
+    parser.add_argument("--input-recovery", action="store_true", help="correct pre-injection service mouse denial bookkeeping only")
     args=parser.parse_args()
-    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening,args.low_bandwidth_office,args.padding_trace)
+    try: build(args.dest,args.upstream_cache,args.wan_experiment,args.lan_diagnostics,args.keyboard_shortcuts,args.workstation_controls,args.keyboard_redirection,args.wan_office,args.service_hardening,args.low_bandwidth_office,args.padding_trace,args.input_recovery)
     except (OSError,ValueError,subprocess.CalledProcessError) as e:
         print("Not materialized:",e,file=sys.stderr);return 1
     return 0
