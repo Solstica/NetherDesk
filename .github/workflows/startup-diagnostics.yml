@@ -1,0 +1,25 @@
+name: NetherDesk exact portable startup probes
+on:
+  push:
+    branches: [experiment/startup-diagnostics]
+    paths:
+      - '.github/workflows/startup-diagnostics.yml'
+      - 'netherdesk/tests/startup_artifact_probe.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Probe exact CI binaries and benign launcher entry points
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & .\netherdesk\tests\startup_artifact_probe.ps1
