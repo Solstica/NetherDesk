@@ -53,6 +53,14 @@ internal static class ProfileMigration {
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
     static extern SafeFileHandle CreateFileW(string path,uint access,uint share,
         IntPtr security,uint creation,uint flags,IntPtr template);
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        [MarshalAs(UnmanagedType.Bool)] public bool Inherit;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool CreateDirectoryW(string path,ref SecurityAttributes security);
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInfoNative info);
     [DllImport("advapi32.dll",SetLastError=true)]
@@ -166,10 +174,41 @@ internal static class ProfileMigration {
             }
         }
     }
+    internal static bool PathAvailable(string path) {
+        // Existence helpers can return false on permission or path errors.
+        // Treat only a verified not-found result as free.
+        try {File.GetAttributes(path);return false;}
+        catch(FileNotFoundException){return true;}
+        catch(DirectoryNotFoundException){return true;}
+    }
     internal static void NewPrivateDirectory(string path) {
-        Need(!Directory.Exists(path)&&!File.Exists(path),"Staging path already exists.");
-        Directory.CreateDirectory(path,NewDirectoryAcl());
+        Need(PathAvailable(path),"Staging path already exists.");
+        byte[] bytes=NewDirectoryAcl().GetSecurityDescriptorBinaryForm();
+        var pin=GCHandle.Alloc(bytes,GCHandleType.Pinned);
+        try {
+            var sec=new SecurityAttributes{Length=Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor=pin.AddrOfPinnedObject(),Inherit=false};
+            // Native creation is exclusive: never adopt an existing directory
+            // if a racing creator arrives after the initial existence test.
+            Need(CreateDirectoryW(path,ref sec),"Cannot create a new private staging directory.");
+        } finally {pin.Free();}
         NeedPrivate(path,true);
+    }
+    internal sealed class Slots {
+        internal string Stage,Backup,Failed;
+    }
+    internal static Slots ChooseSlots(string root,Func<string> nextSuffix) {
+        for(int i=0;i<128;i++) {
+            string suffix=nextSuffix();
+            Need(Regex.IsMatch(suffix,@"^[0-9a-f]{3}$"),"Invalid staging slot.");
+            // Every name is exactly as long as "data": no leaf path grows.
+            // Keep all three in the same directory and same NTFS volume.
+            var slots=new Slots{Stage=Path.Combine(root,"s"+suffix),
+                Backup=Path.Combine(root,"b"+suffix),Failed=Path.Combine(root,"f"+suffix)};
+            if(PathAvailable(slots.Stage)&&PathAvailable(slots.Backup)&&PathAvailable(slots.Failed))
+                return slots;
+        }
+        throw new Refusal("No unused short staging slot; no profile was changed.");
     }
     internal static FileStream NewPrivateFile(string path) {
         return new FileStream(path,FileMode.CreateNew,FileSystemRights.FullControl,
@@ -272,12 +311,12 @@ internal static class ProfileMigration {
         Verify(data,entries,false);
         int count=entries.Values.Count(e=>!e.Directory);
         log("PREFLIGHT: complete current-user-owned regular profile; "+count+" file hashes checked locally.");
-        string suffix=Guid.NewGuid().ToString("N");
-        string stage=Path.Combine(root,"data.protected-stage-"+suffix);
-        string backup=Path.Combine(root,"data.before-migration-"+suffix);
-        string failed=Path.Combine(root,"data.failed-stage-"+suffix);
+        var slots=ChooseSlots(root,delegate{return Guid.NewGuid().ToString("N").Substring(0,3);});
+        string stage=slots.Stage,backup=slots.Backup,failed=slots.Failed;
+        Need(stage.Length==data.Length&&backup.Length==data.Length&&failed.Length==data.Length,
+            "Staging would increase profile path length.");
         NewPrivateDirectory(stage);
-        log("STAGING: creating new current-user-only copy. Original data is untouched.");
+        log("STAGING: "+Path.GetFileName(stage)+" (same path length as data), private new copy; original untouched.");
         foreach(var e in entries.Values.Where(x=>x.Directory).OrderBy(x=>x.Rel.Length))
             NewPrivateDirectory(Path.Combine(stage,e.Rel));
         foreach(var e in entries.Values.Where(x=>!x.Directory)) {
@@ -295,7 +334,7 @@ internal static class ProfileMigration {
         guard();
         Verify(data,entries,false);
         guard();
-        Need(!Directory.Exists(backup)&&!File.Exists(backup),"Backup path already exists.");
+        Need(PathAvailable(backup)&&PathAvailable(failed),"Backup or failed-copy path already exists.");
         log("VERIFIED: "+count+" file hashes match; all destination ACLs private.");
         log("BACKUP: "+Path.GetFileName(backup));
         Directory.Move(data,backup);
@@ -306,7 +345,7 @@ internal static class ProfileMigration {
         } catch {
             // Preserve both copies even if the transaction/rollback is interrupted.
             if(installed&&Directory.Exists(data))Directory.Move(data,failed);
-            if(!Directory.Exists(data)&&!File.Exists(data))Directory.Move(backup,data);
+            if(PathAvailable(data))Directory.Move(backup,data);
             throw;
         }
         log("SUCCESS: protected copy activated; original data and its ACLs retained.");
@@ -316,9 +355,9 @@ internal static class ProfileMigration {
 
 internal static class RepairProgram {
     static void Usage() {
-        Console.WriteLine("NetherDesk local portable data recovery (unsigned developer utility)");
+        Console.WriteLine("NetherDesk local portable data recovery v2 (unsigned developer utility)");
         Console.WriteLine("Double-click: confirms the integrated folder in Downloads.");
-        Console.WriteLine("Or: Migrate-NetherDeskData.exe --portable-root <absolute folder> --apply");
+        Console.WriteLine("Or: Migrate-NetherDeskData-v2.exe --portable-root <absolute folder> --apply");
         Console.WriteLine("No administrator permissions, services, network, or script engine.");
     }
     public static int Main(string[] args) {

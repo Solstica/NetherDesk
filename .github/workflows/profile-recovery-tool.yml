@@ -20,7 +20,7 @@ jobs:
         run: |
           mkdir dist
           set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:RepairProgram /r:System.ServiceProcess.dll /win32manifest:netherdesk\profile-recovery\asInvoker.manifest /out:dist\Migrate-NetherDeskData.exe netherdesk\profile-recovery\ProfileRecovery.cs
+          "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:RepairProgram /r:System.ServiceProcess.dll /win32manifest:netherdesk\profile-recovery\asInvoker.manifest /out:dist\Migrate-NetherDeskData-v2.exe netherdesk\profile-recovery\ProfileRecovery.cs
           if errorlevel 1 exit /b 1
           "%CSC%" /nologo /optimize+ /target:exe /platform:x64 /main:ProfileToolFixture /r:System.ServiceProcess.dll /win32manifest:netherdesk\profile-recovery\asInvoker.manifest /out:profile-fixture.exe netherdesk\profile-recovery\ProfileRecovery.cs netherdesk\profile-recovery\Fixture.cs
           if errorlevel 1 exit /b 1
@@ -44,7 +44,8 @@ jobs:
             $acl=Get-Acl -LiteralPath $folder
             $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($u.SID,[System.Security.AccessControl.FileSystemRights]::Modify,[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow))
             Set-Acl -LiteralPath $folder -AclObject $acl
-            Copy-Item -LiteralPath @('.\dist\Migrate-NetherDeskData.exe','.\profile-fixture.exe','.\acl-probe.exe') -Destination $folder
+            Copy-Item -LiteralPath @('.\dist\Migrate-NetherDeskData-v2.exe','.\profile-fixture.exe','.\acl-probe.exe') -Destination $folder
+            Copy-Item -LiteralPath .\netherdesk\profile-recovery\LegacyPathFixture.config -Destination (Join-Path $folder 'profile-fixture.exe.config')
             Set-Content -LiteralPath (Join-Path $folder 'foreign-owner.bin') -Value 'synthetic parent-owned file'
             $cred=[pscredential]::new(('.\'+$account),$localPassword)
             $stdout=Join-Path $env:RUNNER_TEMP 'ndrepair-stdout.txt'
@@ -61,8 +62,8 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $hash=(Get-FileHash -LiteralPath .\dist\Migrate-NetherDeskData.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  Migrate-NetherDeskData.exe" | Set-Content -Encoding ASCII -LiteralPath .\dist\SHA256SUMS.txt
+          $hash=(Get-FileHash -LiteralPath .\dist\Migrate-NetherDeskData-v2.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Migrate-NetherDeskData-v2.exe" | Set-Content -Encoding ASCII -LiteralPath .\dist\SHA256SUMS.txt
           @{
             kind='Unsigned standalone local profile recovery utility'
             source_revision=$env:GITHUB_SHA
@@ -70,14 +71,14 @@ jobs:
             package_pin='7dfebd4f2d5858b5855be2b49f6c8905a7438f5d'
             signing='unsigned asInvoker'
             runtime='.NET Framework 4.x, x64'
-            verification='ordinary-user Windows NTFS synthetic fixture; no real profile or remote host'
+            verification='ordinary-user Windows NTFS synthetic fixture, actual 255-character source and >260 old-stage legacy refusal; no real profile or remote host'
             independent_defender='NOT_TESTED'
           } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath .\dist\NETHERDESK-SOURCE.json
           Copy-Item -LiteralPath .\netherdesk\profile-recovery\README.md -Destination .\dist
       - name: Upload small developer tool only after fixtures pass
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: NetherDesk-profile-recovery-${{ github.sha }}
+          name: NetherDesk-profile-recovery-v2-${{ github.sha }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
