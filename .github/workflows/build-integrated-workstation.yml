@@ -2,7 +2,7 @@ name: NetherDesk unified workstation file and game developer build
 on:
   workflow_dispatch:
   push:
-    branches: [experiment/workstation-game-file]
+    branches: [experiment/workstation-game-file, fix/workstation-win-package]
     paths:
       - '.github/workflows/build-integrated-workstation.yml'
       - 'netherdesk/**'
@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      - name: ZIP repack and native launcher pin regression
+        run: python netherdesk/tests/workstation_package_test.py
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -230,6 +232,8 @@ jobs:
           retention-days: 14
 
   android:
+    # Packaging-only hotfix retains the already verified immutable Android APK.
+    if: github.ref != 'refs/heads/fix/workstation-win-package'
     name: Android arm64 unified game and file controls
     runs-on: ubuntu-24.04
     timeout-minutes: 120

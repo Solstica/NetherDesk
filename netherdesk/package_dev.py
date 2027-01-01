@@ -5,6 +5,7 @@ also checks the files actually shipped, their hashes, and the source bases.
 Never signs with production keys or runs the remote-control applications.
 """
 import argparse
+from copy import copy
 import hashlib
 import json
 import os
@@ -95,8 +96,20 @@ def package(source, output, platform):
             for name in required:
                 if name.endswith((".exe",".dll")) and pe_arch(src.read(have[name]))!=0x8664:
                     raise ValueError(f"not x64: {name}")
+            mode_bytes = None
+            if info.get("workstation"):
+                mode_directory = Path(os.environ["NETHERDESK_MODE_OUTPUT"])
+                modes = mode_directory/"NetherDesk-Modes.exe"
+                mode_bytes = modes.read_bytes()
+                pin = info["native_auto_menu"]
+                if pe_arch(mode_bytes) != 0x8664 or hashlib.sha256(mode_bytes).hexdigest() != pin["launcher_sha256"]:
+                    raise ValueError("Unexpected native menu output")
+                if hashlib.sha256(src.read(have["crossdesk.exe"])).hexdigest() != pin["target_crossdesk_sha256"]:
+                    raise ValueError("Native menu not pinned to zipped client")
             # Do not extract or execute any inherited binary on the build runner.
-            for item in src.infolist(): dst.writestr(item,src.read(item))
+            # ZipFile.writestr mutates ZipInfo (including header_offset). Never
+            # pass it a ZipInfo owned by the source archive: keep its index readable.
+            for item in src.infolist(): dst.writestr(copy(item),src.read(item))
             dst.writestr("NETHERDESK-SOURCE.json",json_bytes(info))
             for name in ("LICENSE","PRIVACY.md"): dst.write(source/name,name)
             dst.write(source/"deps/submodules/minirtc/LICENSE","MiniRTC-LICENSE.txt")
@@ -104,14 +117,7 @@ def package(source, output, platform):
             dst.write(OVERLAY/"netherdesk/TRY_DEV.md","TRY_DEV.md")
             dst.write(OVERLAY/"netherdesk/host-check.html","host-check.html")
             if info.get("workstation"):
-                mode_directory = Path(os.environ["NETHERDESK_MODE_OUTPUT"])
-                modes = mode_directory/"NetherDesk-Modes.exe"
-                pin = info["native_auto_menu"]
-                if pe_arch(modes.read_bytes()) != 0x8664 or hashlib.sha256(modes.read_bytes()).hexdigest() != pin["launcher_sha256"]:
-                    raise ValueError("Unexpected native menu output")
-                if hashlib.sha256(src.read(have["crossdesk.exe"])).hexdigest() != pin["target_crossdesk_sha256"]:
-                    raise ValueError("Native menu not pinned to zipped client")
-                dst.write(modes, "NetherDesk-Modes.exe")
+                dst.writestr("NetherDesk-Modes.exe", mode_bytes)
                 dst.write(mode_directory/"MODE-LAUNCHER-PIN.json","MODE-LAUNCHER-PIN.json")
                 for name in ("WORKSTATION_INCREMENT.md", "FILE_DROP.md", "GAME_TOUCH.md"):
                     dst.write(OVERLAY/"netherdesk"/name,name)
@@ -134,6 +140,19 @@ def package(source, output, platform):
             if info.get("wan_office"):
                 dst.write(OVERLAY/"netherdesk/Start-WanOffice.ps1","Start-WanOffice.ps1")
                 dst.write(OVERLAY/"netherdesk/WAN_OFFICE.md","WAN_OFFICE.md")
+        # Reopen the finished archive; every member must pass CRC and the
+        # packaged menu must still pin the actual shipped client (not a runner path).
+        with zipfile.ZipFile(binary) as packed:
+            corrupt = packed.testzip()
+            if corrupt is not None:
+                raise ValueError(f"corrupt final ZIP member: {corrupt}")
+            if info.get("workstation"):
+                if hashlib.sha256(packed.read(have["crossdesk.exe"])).hexdigest() != pin["target_crossdesk_sha256"]:
+                    raise ValueError("Packaged client hash mismatch")
+                if hashlib.sha256(packed.read("NetherDesk-Modes.exe")).hexdigest() != pin["launcher_sha256"]:
+                    raise ValueError("Packaged native menu hash mismatch")
+                if json.loads(packed.read("MODE-LAUNCHER-PIN.json")) != pin:
+                    raise ValueError("Packaged native menu pin manifest mismatch")
     elif platform == "android":
         original = source/"apps/android/app/build/outputs/apk/debug/app-debug.apk"
         binary = output/("NetherDesk-android-arm64-workstation-test.apk" if info.get("workstation") else "NetherDesk-android-arm64-dev.apk")
